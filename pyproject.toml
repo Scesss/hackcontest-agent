@@ -2,7 +2,10 @@
 name = "hse-avito-hackcontest"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "tree-sitter>=0.27.0",
+    "tree-sitter-cpp>=0.23.4",
+]
 
 [dependency-groups]
 dev = [

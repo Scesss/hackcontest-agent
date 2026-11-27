@@ -77,9 +77,10 @@ def test_queue_after_lost_reply_and_partial_verdict(tmp_path):
 
     db = tmp_path / "state.sqlite"
     q = Outbox(db, fake, lambda: clock[0])
+    proof = {"provider": "live-qwen", "reply": {"params": {"size": 1}}}
     q.refresh()
     assert q.known("3-1")
-    assert q.add("1-1", b"7\n") and q.add("1-2", b"8\n")
+    assert q.add("1-1", b"7\n", proof) and q.add("1-2", b"8\n", proof)
     with pytest.raises(RuntimeError, match="lost response"):
         q.pump(tmp_path)
     q.db.close()
@@ -95,8 +96,8 @@ def test_queue_after_lost_reply_and_partial_verdict(tmp_path):
     q.pump(tmp_path)
     assert not q.active()
     assert q.known("1-1") and not q.known("1-2")
-    assert not q.add("1-2", b"8\n")
-    assert q.add("1-2", b"9\n")
+    assert not q.add("1-2", b"8\n", proof)
+    assert q.add("1-2", b"9\n", proof)
     q.db.close()
 
 

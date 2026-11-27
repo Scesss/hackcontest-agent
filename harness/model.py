@@ -20,6 +20,9 @@ graph: {"kind":"graph","size":[lo,hi],"edges":[lo,hi],"connected":bool}
 Graph means a simple undirected 1-indexed graph with n m, then m pairs.
 Array means n followed by n integers. Other kinds have a single token.
 Optional "cases":[lo,hi] adds a leading test count. Optional "total_size":N caps summed sizes.
+For tuples or tables use {"kind":"rows","sections":[{"repeat":1,"fields":[{"name":"n","type":"int","min":1,"max":100}]}]}.
+One section describes one line or repeated lines. Field count, row repeat, min and max may be integers or
+"$n" referencing earlier scalar integer fields. Word fields also require alphabet; min/max then bound length.
 All intervals inclusive. Preserve every stated constraint. Return complete:false for an unsupported
 constraint or format. For unique token output return {"kind":"tokens"}. For numeric tolerance
 return {"kind":"float","abs":A,"rel":R} only if the rule is max(A,R*abs(expected)).
@@ -31,8 +34,14 @@ Cite the line, the mathematical condition and how you expect the answers to diff
 For example check first/last feasible values, singleton graphs, sentinel values, arithmetic
 range or documented rounding. For equality by hash, compare ordinary inputs against exact equality.
 Choose a small valid input via {"size":int,"style":STYLE,"seed":int,"cases":int}.
+For rows, other literal cases, or an official validator, provide {"input_text":"..."} as params.
+For a single small integer/array case you may use {"values":[integers]} instead.
 Return {"line":int,"hypothesis":"...","prediction":"...","params":{...}}.
 Allowed styles: """ + ", ".join(STYLES)
+
+BLOCKS = """Select up to three block ids that together implement the relevant mathematical operation.
+Use the source outline, line hints and problem. Return {"blocks":["id"],"purpose":"..."}.
+Keep original block ids and explain the purpose of your selection in one sentence."""
 
 DIRECT = """Given the mathematical problem, reference and candidate, propose one small valid
 ordinary functional test on which their mathematical answers differ. Return {"input":"..."}."""
@@ -65,14 +74,20 @@ class Model:
         if self.blocked or self.calls.total() >= self.budget:
             raise NoModelReply("Model budget exhausted")
         index = self.calls[name]
-        self.calls[name] += 1
         if not self.live:
             replies = self.replies.get(name, [])
             if index >= len(replies):
                 raise NoModelReply(f"No recorded reply for {name}")
+            self.calls[name] += 1
             value = replies[index]
         else:
-            system = {"spec": SPEC, "hypothesis": HYPOTHESIS, "direct": DIRECT}[action]
+            self.calls[name] += 1
+            system = {
+                "spec": SPEC,
+                "hypothesis": HYPOTHESIS,
+                "direct": DIRECT,
+                "blocks": BLOCKS,
+            }[action]
             body = {
                 "model": MODEL,
                 "temperature": 0,

@@ -4,6 +4,8 @@ import itertools
 import random
 from dataclasses import dataclass
 
+from .rows import sections, valid_rows
+
 STYLES = ("minimum", "maximum", "zero", "mixed", "ascending", "descending", "random")
 MAX_ITEMS = 64
 
@@ -26,6 +28,11 @@ class Grammar:
 
     def __post_init__(self):
         kind = self.spec.get("kind")
+        if kind == "rows":
+            if self.spec.keys() != {"kind", "sections"}:
+                raise ValueError("Unknown rows constraint")
+            sections(self.spec)
+            return
         common = {"kind", "cases", "total_size"}
         options = {
             "integer": {"value"},
@@ -63,6 +70,8 @@ class Grammar:
     def valid(self, data):
         if not data or len(data) > 65536:
             return False
+        if self.spec["kind"] == "rows":
+            return valid_rows(self.spec["sections"], data)
         tokens = iter(data.split())
         spec = self.spec
 
@@ -129,6 +138,8 @@ class Grammar:
         if style not in STYLES or type(size) is not int or not 0 <= size <= MAX_ITEMS:
             return None
         spec = self.spec
+        if spec["kind"] == "rows":
+            return None
         rng = random.Random(seed)
         kind = spec["kind"]
         count = (spec["cases"][0] if cases is None else cases) if "cases" in spec else 1
@@ -189,7 +200,26 @@ class Grammar:
         data = ("\n".join(rows) + "\n").encode()
         return data if self.valid(data) else None
 
+    def literal(self, values):
+        if (
+            not isinstance(values, list)
+            or len(values) > MAX_ITEMS
+            or not all(type(x) is int for x in values)
+        ):
+            return None
+        kind = self.spec["kind"]
+        if kind not in {"array", "integer"}:
+            return None
+        lines = ["1"] if "cases" in self.spec else []
+        if kind == "array":
+            lines.append(str(len(values)))
+        lines.append(" ".join(map(str, values)))
+        data = ("\n".join(lines) + "\n").encode()
+        return data if self.valid(data) else None
+
     def suite(self, seed, budget):
+        if self.spec["kind"] == "rows":
+            return
         spec = self.spec
         low, high = spec.get("size", (1, 1))
         sizes = tuple(

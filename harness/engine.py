@@ -2,10 +2,12 @@ import hashlib
 import json
 import time
 from decimal import Decimal, DecimalException
+from itertools import zip_longest
 
 from .contest import numeric, save, write
+from .guidance import proposal
 from .inputs import Grammar
-from .model import NoModelReply
+from .model import MODEL, NoModelReply
 from .sandbox import Program
 
 
@@ -72,17 +74,21 @@ class Task:
         self.grammar = None
         self.complete = False
         self.seen = set()
+        self.focus = {}
         self.history = {sid: [] for sid in self.paths}
         self.hypotheses = {sid: set() for sid in self.paths}
         self.samples = []
+        self.sample_answers = {}
         for item in self.meta.get("samples", []):
             value = item.get("input") if isinstance(item, dict) else item
             if not isinstance(value, str):
                 raise TypeError(f"Unknown sample input for task {self.id}")
             self.samples.append(value.encode())
+            if isinstance(item, dict) and isinstance(item.get("output"), str):
+                self.sample_answers[value.encode()] = item["output"]
 
-    def prepare(self, model, log):
-        spec = self.meta
+    def prepare(self, model, log, shared=None):
+        spec = shared if shared is not None else self.meta
         if "grammar" not in spec:
             if model is None:
                 log(
@@ -128,10 +134,19 @@ class Task:
             log("unsupported_grammar", problem=self.id, detail=str(exc))
 
     def same(self, data, expected, actual):
+        if self.meta.get("checker_unavailable") and not self.checker:
+            return None
         if self.checker:
             record = json.dumps(
                 {"input": data.decode(), "reference": expected, "output": actual}
             ).encode()
+            if self.meta.get("checker_protocol") == "files":
+                result = self.checker.run(record, self.seconds, checker_files=True)
+                if result.status == "ok":
+                    return True
+                if result.status == "runtime_error" and result.code in {1, 2}:
+                    return False
+                return None
             result = self.checker.run(record, self.seconds)
             if result.status == "ok" and result.output.strip() in {"OK", "WA"}:
                 return result.output.strip() == "OK"
@@ -140,8 +155,20 @@ class Task:
 
 
 def evaluate(
-    manifests, output, cache, model, mode, budget, rounds, seed, outbox=None, tick=None
+    manifests,
+    output,
+    cache,
+    model,
+    mode,
+    budget,
+    rounds,
+    seed,
+    outbox=None,
+    tick=None,
+    shared_specs=None,
 ):
+    if outbox is not None and (mode != "guided" or not model.live):
+        raise ValueError("Competition submissions require live Qwen proposals")
     started = time.monotonic()
     output.mkdir(parents=True, exist_ok=False)
     found = {}
@@ -167,7 +194,11 @@ def evaluate(
                 task = Task(manifest, cache)
                 if any(t.id == task.id for t in tasks):
                     raise ValueError(f"Duplicate task {task.id}")
-                task.prepare(model if mode == "guided" else None, log)
+                task.prepare(
+                    model if mode == "guided" and shared_specs is None else None,
+                    log,
+                    (shared_specs or {}).get(task.id),
+                )
                 tasks.append(task)
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 skipped[str(manifest)] = str(exc)
@@ -181,17 +212,31 @@ def evaluate(
                 and not (outbox and outbox.known(f"{task.id}-{sid}"))
             ]
 
-        def check(task, data, origin, only=None):
-            if data is None or not data or len(data) > 65536:
+        def check(task, data, origin, only=None, provenance=None):
+            def feedback(verdict):
+                if provenance:
+                    pair = provenance["requested_for"]
+                    detail = {
+                        "verdict": verdict,
+                        "input": data[:160].decode() if data else "",
+                        "proposal": provenance["reply"],
+                    }
+                    task.history[pair.split("-")[1]].append(detail)
+                    log("proposal_feedback", pair=pair, **detail)
+
+            if not data or len(data) > 65536:
+                feedback("invalid_or_repeated_proposal")
                 return
             digest = hashlib.sha256(data).hexdigest()
             targets = [only] if only else open_ids(task)
             targets = [sid for sid in targets if (digest, sid) not in task.seen]
             if not targets:
+                feedback("already_checked")
                 return
             if task.validator:
                 valid = task.validator.run(data, task.seconds)
                 if valid.status != "ok":
+                    feedback("validator_rejected")
                     log(
                         "validator_rejected",
                         problem=task.id,
@@ -200,17 +245,35 @@ def evaluate(
                     )
                     return
             elif data not in task.samples and not (
-                task.complete and task.grammar and task.grammar.valid(data)
+                not task.meta.get("validator_unavailable")
+                and task.complete
+                and task.grammar
+                and task.grammar.valid(data)
             ):
+                feedback("input_constraints_unconfirmed")
                 return
             reference = task.reference.run(data, task.seconds)
             if reference.status != "ok":
+                feedback("reference_" + reference.status)
                 log(
                     "reference_error",
                     problem=task.id,
                     status=reference.status,
                     detail=reference.detail,
                 )
+                return
+            expected_sample = task.sample_answers.get(data)
+            if (
+                expected_sample is not None
+                and task.same(data, expected_sample, reference.output) is False
+            ):
+                log("reference_sample_mismatch", problem=task.id, digest=digest)
+                return
+            if (
+                task.checker
+                and task.same(data, reference.output, reference.output) is not True
+            ):
+                log("checker_rejects_reference", problem=task.id, digest=digest)
                 return
             for sid in targets:
                 task.seen.add((digest, sid))
@@ -248,12 +311,17 @@ def evaluate(
                     **observation,
                 )
                 if verdict == "wrong_answer":
-                    if outbox and not outbox.add(pair, data):
+                    if outbox and (
+                        not provenance or provenance["provider"] != "live-qwen"
+                    ):
+                        raise ValueError("A submission requires Qwen provenance")
+                    if outbox and not outbox.add(pair, data, provenance):
                         continue
                     path = output / "cases" / (pair + ".in")
                     write(path, data)
                     found[pair] = {
                         "strategy": origin,
+                        "proposal": provenance,
                         "elapsed": round(time.monotonic() - started, 4),
                         "sha256": digest,
                         "expected": reference.output,
@@ -264,7 +332,7 @@ def evaluate(
                 tick()
 
         # First give every task its samples and one generated boundary before the rest of the sweep.
-        if mode != "direct":
+        if mode == "local":
             suites = {}
             for task in tasks:
                 for sample in task.samples:
@@ -281,56 +349,27 @@ def evaluate(
 
         if mode != "local":
             for _ in range(1 if mode == "direct" else rounds):
-                for task in tasks:
-                    for sid in list(open_ids(task)):
-                        if sid not in open_ids(task):
+                for slots in zip_longest(*(open_ids(task) for task in tasks)):
+                    for task, sid in zip(tasks, slots, strict=True):
+                        if sid is None or sid not in open_ids(task):
                             continue
                         pair = f"{task.id}-{sid}"
                         action = "direct" if mode == "direct" else "hypothesis"
-                        payload = {
-                            "statement": task.statement,
-                            "grammar": task.grammar.spec if task.grammar else None,
-                            "reference": task.reference_path.read_text(),
-                            "candidate": "\n".join(
-                                f"{i}: {line}"
-                                for i, line in enumerate(
-                                    task.paths[sid].read_text().splitlines(), 1
-                                )
-                            ),
-                            "observations": task.history[sid][-6:],
-                            "prior_hypotheses": sorted(task.hypotheses[sid]),
-                        }
                         try:
-                            reply = model.ask(action, pair, payload)
-                            if action == "direct":
-                                data = reply["input"].encode()
-                            else:
-                                explanation = reply["hypothesis"].strip()
-                                line = reply["line"]
-                                if (
-                                    not explanation
-                                    or not 1
-                                    <= line
-                                    <= len(payload["candidate"].splitlines())
-                                    or not reply["prediction"].strip()
-                                ):
-                                    raise ValueError(
-                                        "Missing line, hypothesis or prediction"
-                                    )
-                                if explanation in task.hypotheses[sid]:
-                                    continue
-                                task.hypotheses[sid].add(explanation)
-                                log("hypothesis", pair=pair, reply=reply)
-                                if not task.grammar:
-                                    continue
-                                params = reply["params"]
-                                data = task.grammar.case(
-                                    params["size"],
-                                    params["style"],
-                                    params.get("seed", seed),
-                                    params.get("cases"),
-                                )
-                            check(task, data, action, sid if mode == "direct" else None)
+                            data, reply = proposal(task, sid, model, action, log)
+                            provenance = {
+                                "model": MODEL,
+                                "provider": "live-qwen" if model.live else "replay",
+                                "requested_for": pair,
+                                "reply": reply,
+                            }
+                            check(
+                                task,
+                                data,
+                                action,
+                                sid if mode == "direct" else None,
+                                provenance,
+                            )
                         except (
                             NoModelReply,
                             KeyError,

@@ -37,7 +37,7 @@ class Outbox:
         self.next_poll = 0
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS cases (
-                pair TEXT, digest TEXT, input BLOB, state TEXT, batch TEXT,
+                pair TEXT, digest TEXT, input BLOB, state TEXT, batch TEXT, provenance TEXT NOT NULL,
                 PRIMARY KEY(pair, digest));
             CREATE TABLE IF NOT EXISTS batches (
                 key TEXT PRIMARY KEY, payload BLOB, sid TEXT, state TEXT, response TEXT);
@@ -63,7 +63,13 @@ class Outbox:
             ).fetchone()
         )
 
-    def add(self, pair, data):
+    def add(self, pair, data, provenance):
+        if (
+            not provenance
+            or provenance.get("provider") != "live-qwen"
+            or not provenance.get("reply")
+        ):
+            raise ValueError("Only a live Qwen proposal can enter the submission queue")
         if not PAIR.fullmatch(pair):
             raise ValueError("Invalid pair id")
         digest = hashlib.sha256(data).hexdigest()
@@ -71,8 +77,8 @@ class Outbox:
             if self.known(pair):
                 return False
             inserted = self.db.execute(
-                "INSERT OR IGNORE INTO cases VALUES (?,?,?,'pending',NULL)",
-                (pair, digest, data),
+                "INSERT OR IGNORE INTO cases VALUES (?,?,?,'pending',NULL,?)",
+                (pair, digest, data, json.dumps(provenance, ensure_ascii=False)),
             )
         return inserted.rowcount == 1
 

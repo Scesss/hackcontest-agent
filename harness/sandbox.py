@@ -12,18 +12,26 @@ from dataclasses import dataclass
 from pathlib import Path
 
 IMAGE = "hackcontest-runner:local"
-LIMIT = 65536
 
 # The inner clock starts after Docker has started the container.
 WORKER = """
-import json, os, resource, subprocess, sys, tempfile, time
+import json, resource, subprocess, sys, tempfile, time
+from pathlib import Path
+argv = sys.argv[3:]
+if sys.argv[2] == "files":
+    record = json.load(sys.stdin)
+    for field in ("input", "output", "reference"):
+        Path(field).write_text(record[field])
+        argv.append(field)
 def limits():
     resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
 with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
     start = time.monotonic()
+    code = None
     try:
-        p = subprocess.run(sys.argv[2:], stdin=sys.stdin.buffer, stdout=out, stderr=err,
+        p = subprocess.run(argv, stdin=sys.stdin.buffer, stdout=out, stderr=err,
                            timeout=float(sys.argv[1]), preexec_fn=limits)
+        code = p.returncode
         status = 'ok' if p.returncode == 0 else 'runtime_error'
     except subprocess.TimeoutExpired:
         status = 'timeout'
@@ -31,7 +39,7 @@ with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         status = 'output_limit'
     out.seek(0)
     err.seek(0)
-    print(json.dumps(dict(status=status, seconds=time.monotonic()-start,
+    print(json.dumps(dict(status=status, code=code, seconds=time.monotonic()-start,
                           output=out.read().decode('utf-8', 'replace'),
                           detail=err.read(1600).decode('utf-8', 'replace'))))
 """
@@ -43,6 +51,7 @@ class Result:
     output: str = ""
     seconds: float = 0
     detail: str = ""
+    code: int | None = None
 
 
 def container(source, argv, data, timeout, *, compile_mode=False):
@@ -146,7 +155,7 @@ class Program:
         self.path = target
         self.argv = ["/program"]
 
-    def run(self, data: bytes, seconds: float) -> Result:
+    def run(self, data: bytes, seconds: float, *, checker_files=False) -> Result:
         if self.error:
             return self.error
         if not math.isfinite(seconds) or not 0 < seconds <= 60:
@@ -155,7 +164,15 @@ class Program:
             raise ValueError("Local input exceeds 1 MiB")
         process = container(
             self.path,
-            ["python", "-I", "-c", WORKER, str(seconds), *self.argv],
+            [
+                "python",
+                "-I",
+                "-c",
+                WORKER,
+                str(seconds),
+                "files" if checker_files else "stdin",
+                *self.argv,
+            ],
             data,
             seconds + 20,
         )

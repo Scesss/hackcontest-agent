@@ -179,16 +179,40 @@ def normalize(root, pid, raw):
         if key in obj:
             manifest[key] = obj[key]
     for key in ("validator", "checker"):
-        if isinstance(obj.get(key), dict) and obj[key].get("protocol") == (
-            "exit-code" if key == "validator" else "json-stdin"
-        ):
-            manifest[key] = source_file(folder, key, obj[key], lang)
+        tool = obj.get(key)
+        if not tool:
+            continue
+        default_protocol = "exit-code" if key == "validator" else "files"
+        protocol = (
+            tool.get("protocol", default_protocol)
+            if isinstance(tool, dict)
+            else default_protocol
+        )
+        supported = {"exit-code"} if key == "validator" else {"json-stdin", "files"}
+        if protocol not in supported:
+            manifest[key + "_unavailable"] = True
+            continue
+        manifest[key] = source_file(folder, key, tool, lang)
+        if key == "checker":
+            manifest["checker_protocol"] = protocol
+    apply_overrides(folder, manifest)
+    save(folder / "problem.json", manifest)
+    return folder / "problem.json"
+
+
+def apply_overrides(folder, manifest):
     override = folder / "overrides.json"
     if override.exists():
         additions = json.loads(override.read_text())
-        allowed = {"grammar", "compare", "complete", "validator", "checker", "seconds"}
+        allowed = {
+            "grammar",
+            "compare",
+            "complete",
+            "validator",
+            "checker",
+            "checker_protocol",
+            "seconds",
+        }
         if additions.keys() - allowed:
             raise ValueError("Unknown override keys")
         manifest.update(additions)
-    save(folder / "problem.json", manifest)
-    return folder / "problem.json"
