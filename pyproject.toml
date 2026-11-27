@@ -15,3 +15,5 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["docker: requires the local hackcontest-runner image and Docker daemon"]

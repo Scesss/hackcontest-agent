@@ -1,0 +1,11 @@
+{
+  "id": "1",
+  "statement": "Given 1 <= n <= 20 and n integers between -100 and 100, output the maximum sum of a nonempty contiguous subarray.",
+  "grammar": {"kind": "array", "size": [1, 20], "value": [-100, 100]},
+  "complete": true,
+  "compare": {"kind": "tokens"},
+  "reference": "reference.py",
+  "solutions": {"1": "buggy.py", "2": "single.cpp"},
+  "samples": [{"input": "3\n1 -2 4\n", "output": "4\n"}],
+  "seconds": 2
+}

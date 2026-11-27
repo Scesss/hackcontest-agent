@@ -1,0 +1,6 @@
+{
+  "direct:1-1": [{"input": "1\n-2\n"}],
+  "direct:1-2": [{"input": "2\n1 1\n"}],
+  "hypothesis:1-1": [{"line": 6, "hypothesis": "An empty subarray wins for negative values.", "prediction": "Candidate returns zero while the reference is negative.", "params": {"size": 1, "style": "minimum", "seed": 0}}],
+  "hypothesis:1-2": [{"line": 12, "hypothesis": "The candidate returns one element and misses adjacent positive values.", "prediction": "Two positive elements have a sum above either element.", "params": {"size": 2, "style": "maximum", "seed": 0}}]
+}
