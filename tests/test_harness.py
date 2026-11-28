@@ -6,10 +6,39 @@ import pytest
 
 from harness.contest import download
 from harness.engine import compare, evaluate
+from harness.guidance import FLOAT_REVIEW, float_lines, hints, proposal
 from harness.inputs import Grammar
 from harness.model import Model
 from harness.outbox import Outbox
-from harness.sandbox import Program
+from harness.sandbox import Program, Result
+
+
+def test_precision_hint_routing(tmp_path):
+    from types import SimpleNamespace
+
+    path = tmp_path / "candidate.py"
+    path.write_text(
+        '# sqrt(a)\nlabel = "float"\na = n // 3\nb = n / 3\nif b == a: pass\n'
+    )
+    assert float_lines(path.read_text(), ".py") == [4]
+    assert {"lines": [5, 4], "question": FLOAT_REVIEW} in hints(path.read_text(), ".py")
+    assert float_lines("/* double\nsqrt(x) */\nauto e = 1e-7; // float", ".cpp") == [3]
+    assert float_lines("x = 1\nx /= 3", ".py") == [2]
+    payloads = []
+
+    class Recorder:
+        def ask(self, action, pair, payload):
+            payloads.append(payload)
+            return {"input": "1\n"}
+
+    task = SimpleNamespace(
+        id="6", paths={"1": path}, statement="", reference_path=path, grammar=None
+    )
+    proposal(task, "1", Recorder(), "direct", None)
+    assert payloads[-1]["precision_review"] == FLOAT_REVIEW
+    path.write_text("print(5 // 3)")
+    proposal(task, "1", Recorder(), "direct", None)
+    assert "precision_review" not in payloads[-1]
 
 
 def test_input_relations_and_determinism():
@@ -55,6 +84,117 @@ def test_graph_and_tolerance():
     assert compare({"kind": "checker_required"}, "1 2", "2 1") is None
 
 
+@pytest.mark.parametrize("abs_tol,rel_tol", [("0.1", "0"), ("0", "0.1")])
+def test_decimal_comparison_distinguishes_values_at_either_side_of_tolerance(
+    abs_tol, rel_tol
+):
+    rule = {"kind": "float", "abs": abs_tol, "rel": rel_tol}
+    assert compare(rule, "1", "1.099999999999999999999999999999") is True
+    assert compare(rule, "1", "1.1") is True
+    assert compare(rule, "1", "1.100000000000000000000000000001") is False
+
+
+def test_invalid_unicode_proposal_keeps_validation_feedback(tmp_path):
+    manifest = tmp_path / "problem.json"
+    (tmp_path / "echo.py").write_text("print(input())\n")
+    manifest.write_text(
+        json.dumps(
+            {
+                "id": "1",
+                "statement": "Echo an integer.",
+                "reference": "echo.py",
+                "solutions": {"1": "echo.py"},
+                "grammar": {"kind": "integer", "value": [0, 3]},
+                "complete": True,
+                "compare": {"kind": "tokens"},
+            }
+        )
+    )
+    model = Model()
+    model.replies = {
+        "hypothesis:1-1": [
+            {
+                "line": 1,
+                "hypothesis": "Invalid input should be rejected",
+                "prediction": "Validation records a rejection",
+                "params": {"input_text": "x" * 159 + "я"},
+            }
+        ]
+    }
+    out = tmp_path / "run"
+    evaluate([manifest], out, tmp_path / "cache", model, "guided", 0, 1, 27)
+    events = [
+        json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()
+    ]
+    (feedback,) = (event for event in events if event["event"] == "proposal_feedback")
+    assert feedback["verdict"] == "input_violates_grammar"
+    assert feedback["input"] == "x" * 159 + "я"
+
+
+def test_boundary_first_uses_actual_maximum_and_reviews_only_open_pairs(
+    tmp_path, monkeypatch
+):
+    for name in ("reference", "maximum_bug", "small_bug"):
+        (tmp_path / f"{name}.py").write_text("print(input())\n")
+
+    def run(program, data, seconds):
+        n = int(data)
+        wrong = {"maximum_bug": 10**9, "small_bug": 1}.get(program.path.stem) == n
+        return Result("ok", str(0 if wrong else n))
+
+    monkeypatch.setattr(Program, "run", run)
+    manifest = tmp_path / "problem.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "id": "1",
+                "statement": "Echo an integer from 1 to 1000000000.",
+                "reference": "reference.py",
+                "solutions": {"1": "maximum_bug.py", "2": "small_bug.py"},
+                "grammar": {"kind": "integer", "value": [1, 10**9]},
+                "complete": True,
+                "compare": {"kind": "tokens"},
+            }
+        )
+    )
+    model = Model()
+    model.replies = {
+        "hypothesis:1-2": [
+            {
+                "line": 1,
+                "hypothesis": "The first input is mishandled.",
+                "prediction": "It prints zero.",
+                "params": {"input_text": "1\n"},
+            }
+        ],
+    }
+    out = tmp_path / "run"
+    summary = evaluate(
+        [manifest],
+        out,
+        tmp_path / "cache",
+        model,
+        "guided",
+        0,
+        1,
+        27,
+        boundary_first=True,
+    )
+    events = [
+        json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()
+    ]
+    assert summary["found"] == {"1-1": "baseline", "1-2": "hypothesis"}
+    assert summary["model_calls"] == {"hypothesis:1-2": 1}
+    assert (out / "cases/1-1.in").read_bytes() == b"1000000000\n"
+    assert [(e["pair"], e["input"]) for e in events if e["event"] == "run"] == [
+        ("1-1", "1000000000\n"),
+        ("1-2", "1000000000\n"),
+        ("1-2", "999999937\n"),
+        ("1-2", "999950884\n"),
+        ("1-2", "1\n"),
+    ]
+
+
 def test_queue_after_lost_reply_and_partial_verdict(tmp_path):
     clock = [100.0]
     uploads = []
@@ -66,13 +206,10 @@ def test_queue_after_lost_reply_and_partial_verdict(tmp_path):
                 raise RuntimeError("lost response")
             return {"submission_id": "sub_abc"}
         if cmd == "progress":
-            return {"accepted_pairs": ["3-1"]}
+            return {"results": {"3-1": "HACKED", "3-2": []}}
         return {
             "status": "completed",
-            "results": [
-                {"filename": "1-1.in", "verdict": "accepted"},
-                {"filename": "1-2.in", "verdict": "rejected"},
-            ],
+            "results": {"1-1": "HACKED", "1-2": "rejected"},
         }
 
     db = tmp_path / "state.sqlite"
@@ -174,6 +311,8 @@ def test_runner_failure_modes(tmp_path):
     assert Program(path, cache).run(b"", 2).status == "runtime_error"
     path.write_text("print('x'*100000)")
     assert Program(path, cache).run(b"", 2).status == "output_limit"
+    large = Program(path, cache).run(b"", 2, output_limit=200000)
+    assert large.status == "ok" and len(large.output) == 100001
     bad = tmp_path / "bad.cpp"
     bad.write_text("invalid example")
     assert Program(bad, cache).run(b"", 2).status == "compile_error"

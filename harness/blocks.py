@@ -18,6 +18,7 @@ class Block:
     end: int
     owner: str
     title: str
+    scope_start: int = 0
 
     @property
     def id(self):
@@ -25,6 +26,15 @@ class Block:
 
     def describe(self):
         return {"id": self.id, "scope": self.owner, "starts_with": self.title}
+
+
+def cpp_nodes(source):
+    tree = Parser(Language(tree_sitter_cpp.language())).parse(source.encode())
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.named_children))
 
 
 def partition(source, suffix):
@@ -75,12 +85,7 @@ def partition(source, suffix):
                         for s in suite
                     )
     else:
-        data = source.encode()
-        root = Parser(Language(tree_sitter_cpp.language())).parse(data).root_node
-        stack = [root]
-        while stack:
-            node = stack.pop()
-            stack.extend(reversed(node.named_children))
+        for node in cpp_nodes(source):
             begin, end = node.start_point.row + 1, node.end_point.row + 1
             if node.type == "function_definition":
                 decl = node.child_by_field_name("declarator")
@@ -106,6 +111,7 @@ def partition(source, suffix):
                         in {
                             "if_statement",
                             "for_statement",
+                            "for_range_loop",
                             "while_statement",
                             "switch_statement",
                             "do_statement",
@@ -117,15 +123,52 @@ def partition(source, suffix):
     cuts = sorted({i for i in marks if 1 <= i <= len(lines)} | {len(lines) + 1})
     blocks = []
     for start, stop in pairwise(cuts):
-        scope = min(
-            ((b - a, name) for a, b, name in scopes if a <= start <= b),
-            default=(0, "module"),
-        )[1]
+        _, scope, scope_start = min(
+            ((b - a, name, a) for a, b, name in scopes if a <= start <= b),
+            default=(0, "module", 0),
+        )
         title = next(
             (s.strip()[:110] for s in lines[start - 1 : stop - 1] if s.strip()), ""
         )
-        blocks.append(Block(start, stop - 1, scope, title))
+        blocks.append(Block(start, stop - 1, scope, title, scope_start))
     return blocks
+
+
+def review_units(source, suffix):
+    """Join neighbouring syntax blocks; keep function boundaries and source lines."""
+    lines = source.splitlines()
+    units = []
+    declarations = []
+    for b in reversed(partition(source, suffix)):
+        fragment = lines[b.start - 1 : b.end]
+        if not any(line.strip() for line in fragment):
+            continue
+        if b.owner == "module" and all(
+            not line.strip()
+            or re.fullmatch(
+                r"\s*(?:#include\s*[<\"].*|(?:from [\w.]+ )?import [\w., *]+|(?:int|bool|long long|size_t) \w+;)\s*",
+                line,
+            )
+            for line in fragment
+        ):
+            declarations.extend(
+                (i, lines[i - 1])
+                for i in range(b.start, b.end + 1)
+                if lines[i - 1].strip()
+            )
+            continue
+        if (
+            units
+            and (b.owner, b.scope_start) == (units[-1].owner, units[-1].scope_start)
+            and units[-1].end - b.start + 1 <= 30
+            and b.end + 1 == units[-1].start
+        ):
+            following = units.pop()
+            b = Block(b.start, following.end, b.owner, b.title, b.scope_start)
+        units.append(b)
+    return list(reversed(units)), "\n".join(
+        f"{i}: {s}" for i, s in sorted(declarations)
+    )
 
 
 def focused_source(source, blocks, selected):

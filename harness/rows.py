@@ -46,20 +46,20 @@ def sections(spec):
     return rows
 
 
-def valid_rows(rows, data):
+def valid_rows(rows, data, *, max_items=512):
     lines = iter(data.decode("utf-8").splitlines())
     names = {}
     try:
         for section in rows:
             times = bound(section.get("repeat", 1), names)
-            if not 0 <= times <= 512:
+            if not 0 <= times <= max_items:
                 return False
             for _ in range(times):
                 tokens = iter(next(lines).split())
                 for field in section["fields"]:
                     count = bound(field.get("count", 1), names)
                     low, high = bound(field["min"], names), bound(field["max"], names)
-                    if not 0 <= count <= 512:
+                    if not 0 <= count <= max_items:
                         return False
                     for _ in range(count):
                         token = next(tokens)

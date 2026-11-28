@@ -175,7 +175,7 @@ def normalize(root, pid, raw):
     # Time units must be explicit. Unspecified limits are local diagnostics.
     if "time_limit_ms" in obj:
         manifest["seconds"] = float(obj["time_limit_ms"]) / 1000
-    for key in ("grammar", "compare", "complete"):
+    for key in ("grammar", "compare", "complete", "input_limit_bytes"):
         if key in obj:
             manifest[key] = obj[key]
     for key in ("validator", "checker"):
@@ -211,6 +211,7 @@ def apply_overrides(folder, manifest):
             "validator",
             "checker",
             "checker_protocol",
+            "input_limit_bytes",
             "seconds",
         }
         if additions.keys() - allowed:

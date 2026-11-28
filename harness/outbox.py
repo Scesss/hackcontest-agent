@@ -22,6 +22,13 @@ def progress_pairs(reply):
     if not isinstance(reply, dict):
         return set()
     result = set()
+    results = reply.get("results")
+    if isinstance(results, dict):
+        result.update(
+            pair
+            for pair, verdict in results.items()
+            if PAIR.fullmatch(pair) and verdict == "HACKED"
+        )
     for key in ("accepted_pairs", "solved_pairs", "hacked_pairs"):
         items = reply.get(key, [])
         if isinstance(items, list):
@@ -167,6 +174,10 @@ class Outbox:
             return
         statuses = {}
         results = obj.get("results", obj.get("files", []))
+        if isinstance(results, dict):
+            for pair, verdict in results.items():
+                if isinstance(verdict, str):
+                    statuses[pair] = verdict.lower()
         if isinstance(results, list):
             for item in results:
                 if not isinstance(item, dict):

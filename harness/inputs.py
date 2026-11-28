@@ -8,6 +8,8 @@ from .rows import sections, valid_rows
 
 STYLES = ("minimum", "maximum", "zero", "mixed", "ascending", "descending", "random")
 MAX_ITEMS = 64
+INPUT_BYTES = 64 * 1024
+EXPANDED_INPUT_BYTES = 4 * 1024 * 1024
 
 
 def bounds(pair):
@@ -67,13 +69,18 @@ class Grammar:
             ):
                 raise ValueError("word requires an explicit alphanumeric alphabet")
 
-    def valid(self, data):
-        if not data or len(data) > 65536:
+    def valid(self, data, *, expanded=False):
+        expanded = expanded and self.spec["kind"] in ("integer", "array", "rows")
+        max_bytes = EXPANDED_INPUT_BYTES if expanded else INPUT_BYTES
+        if not data or len(data) > max_bytes:
             return False
         if self.spec["kind"] == "rows":
-            return valid_rows(self.spec["sections"], data)
+            return valid_rows(
+                self.spec["sections"], data, max_items=len(data) if expanded else 512
+            )
         tokens = iter(data.split())
         spec = self.spec
+        max_items = len(data) if expanded else MAX_ITEMS
 
         def integer(interval):
             raw = next(tokens)
@@ -86,7 +93,7 @@ class Grammar:
 
         try:
             count = integer(spec["cases"]) if "cases" in spec else 1
-            if count > MAX_ITEMS:
+            if count > max_items:
                 return False
             total = 0
             for _ in range(count):
@@ -103,7 +110,7 @@ class Grammar:
                         return False
                 else:
                     size = integer(spec["size"])
-                    if size > MAX_ITEMS:
+                    if size > max_items:
                         return False
                     if kind == "array":
                         values = [integer(spec["value"]) for _ in range(size)]

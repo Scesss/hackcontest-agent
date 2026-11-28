@@ -10,11 +10,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .archive import load_archive
-from .blocks import partition
-from .contest import Client, download, save
+from .blocks import partition, review_units
+from .contest import Client, download, numeric, save, write
+from .diagnostics import explain_run, pair_id
 from .engine import evaluate
+from .enumeration import build_fibonacci_suite
 from .model import Model, NoModelReply, token
 from .outbox import Outbox
+from .review_tree import decision_routes
+from .source import read_model_source
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples/max_subarray/problem.json"
@@ -38,15 +42,76 @@ def options():
         description="Differential checks on contest solutions"
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    suite = sub.add_parser(
+        "fibonacci", help="Verify a generator in Docker and pack problem 9 query blocks"
+    )
+    generator = suite.add_mutually_exclusive_group(required=True)
+    generator.add_argument("--source", type=Path, help="Use an existing generator")
+    generator.add_argument(
+        "--live", action="store_true", help="Ask Qwen to write the generator"
+    )
+    suite.add_argument("--out", type=Path, required=True)
+    suite.add_argument("--max-bytes", type=int, default=1_000_000)
     blocks = sub.add_parser(
         "blocks", help="Show a source outline with original line numbers"
     )
+    tree = sub.add_parser("review-tree", help="Show matching source review branches")
+    tree.add_argument("source", type=Path)
+    stress = sub.add_parser(
+        "stress",
+        help="Compare small cases against an independent brute-force oracle locally",
+    )
+    stress.add_argument("manifest", type=Path)
+    stress.add_argument("--out", type=Path, required=True)
+    stress.add_argument("--max-cases", type=int, default=32)
+    stress.add_argument("--language", choices=["python", "cpp"], default="python")
+    plan = stress.add_mutually_exclusive_group(required=True)
+    plan.add_argument(
+        "--source", type=Path, help="Use a saved Python or C++ oracle and generator"
+    )
+    plan.add_argument(
+        "--live", action="store_true", help="Ask Qwen to write the oracle and generator"
+    )
     blocks.add_argument("source", type=Path)
+    blocks.add_argument(
+        "--review-units",
+        action="store_true",
+        help="Show the units reviewed independently by Qwen",
+    )
     run = sub.add_parser("run", help="Run offline by default; writes results locally")
+    experiment = sub.add_parser(
+        "experiment",
+        help="Run local correctness experiments on open variants",
+    )
+    experiment.add_argument("--stage", choices=["online", "final"], default="online")
+    experiment.add_argument("--data", type=Path, default=Path("contest-data"))
+    experiment.add_argument("--runs", type=Path, default=Path("runs"))
+    experiment_budget = experiment.add_mutually_exclusive_group()
+    experiment_budget.add_argument("--requests", type=int, default=8)
+    experiment_budget.add_argument(
+        "--until-quota",
+        action="store_true",
+        help="Keep trying until the model quota stops the run",
+    )
+    sweep = sub.add_parser(
+        "sweep", help="Check local input suites and pack confirmed wrong answers"
+    )
+    sweep.add_argument("--stage", choices=["online", "final"], default="online")
+    sweep.add_argument("--data", type=Path, default=Path("contest-data"))
+    sweep.add_argument("--runs", type=Path, default=Path("runs"))
+    sweep.add_argument("--inputs", type=Path)
+    explain = sub.add_parser("explain-run", help="Summarize an existing run offline")
+    explain.add_argument("run_dir", type=Path)
+    explain.add_argument("--pair", type=pair_id, metavar="PROBLEM-SOLUTION")
     bench = sub.add_parser(
         "bench", help="Compare local, single-request and guided modes"
     )
     run.add_argument("--mode", choices=["local", "direct", "guided"], default="guided")
+    run.add_argument(
+        "--boundary-first",
+        action="store_true",
+        help="Try numeric inputs at the task's upper bounds before guided review",
+    )
     for command in (run, bench):
         command.add_argument("manifests", nargs="*", type=Path, default=[EXAMPLE])
         models = command.add_mutually_exclusive_group()
@@ -56,6 +121,12 @@ def options():
         "contest",
         help="Fetch tasks, evaluate and automatically submit confirmed wrong answers",
     )
+    for command in (run, contest):
+        command.add_argument(
+            "--until-confirmed",
+            action="store_true",
+            help="Keep trying open pairs in guided mode within the request budget",
+        )
     sync = sub.add_parser(
         "fetch", help="Download the raw tasks and normalize their manifests"
     )
@@ -71,6 +142,11 @@ def options():
         )
         command.add_argument("--problem", help="A single official problem number")
     for command in (run, bench, contest):
+        command.add_argument(
+            "--dp-hints",
+            action="store_true",
+            help="Ask Qwen to trace DP transitions, including improvements to an existing state",
+        )
         command.add_argument("--runs", type=Path, default=Path("runs"))
         command.add_argument(
             "--budget", type=int, default=16, help="Local cases per task (plus samples)"
@@ -105,7 +181,7 @@ def run_engine(args, manifests, outbox=None, tick=None):
     print(f"Run: {out}", flush=True)
 
     def execute(selected, folder, shared=None):
-        model = Model(replay, live, args.requests)
+        model = Model(replay, live, args.requests, dp_hints=args.dp_hints)
         return evaluate(
             manifests,
             folder,
@@ -113,11 +189,12 @@ def run_engine(args, manifests, outbox=None, tick=None):
             model,
             selected,
             args.budget,
-            args.rounds,
+            None if getattr(args, "until_confirmed", False) else args.rounds,
             args.seed,
             outbox,
             tick,
             shared_specs=shared,
+            boundary_first=getattr(args, "boundary_first", False),
         )
 
     if args.command == "bench":
@@ -159,15 +236,98 @@ def run_engine(args, manifests, outbox=None, tick=None):
     return result
 
 
+def stress_command(args):
+    from tempfile import TemporaryDirectory
+
+    from .stress import run_stress
+
+    if not 1 <= args.max_cases <= 64:
+        raise ValueError("Choose 1 to 64 stress cases")
+    if args.out.exists():
+        raise ValueError("Use a new output directory for the stress report")
+    if args.source is not None:
+        report = run_stress(
+            args.manifest, args.source, args.out, max_cases=args.max_cases
+        )
+    else:
+        meta = json.loads(args.manifest.read_text())
+        try:
+            reply = Model(live=True, budget=1).ask(
+                "stress_plan",
+                numeric(meta["id"]),
+                {
+                    "statement": meta["statement"],
+                    "language": args.language,
+                    "max_cases": args.max_cases,
+                },
+            )
+        except NoModelReply as exc:
+            raise RuntimeError(str(exc)) from exc
+        code = reply.get("source")
+        if not isinstance(code, str) or not 0 < len(code.encode()) <= 16384:
+            raise ValueError("Qwen must provide a source string of at most 16 KiB")
+        name = "generator.py" if args.language == "python" else "generator.cpp"
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / name
+            source.write_text(code)
+            report = run_stress(
+                args.manifest, source, args.out, max_cases=args.max_cases
+            )
+            write(args.out / name, source.read_bytes())
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if report["checked_cases"] else 2
+
+
 def main():
     args = options()
-    if args.command == "blocks":
+    if args.command == "sweep":
+        from .experiments import local_sweep
+
+        if args.stage == "final" and args.inputs is None:
+            raise ValueError("Provide the final-stage input directory with --inputs")
+        inputs = args.inputs or args.runs / "local-sweep" / "inputs"
+        report = local_sweep(args.data, args.stage, args.runs, inputs)
+        print(json.dumps(report, ensure_ascii=False))
+        return 2 if report.get("skipped_tasks") else 0
+    if args.command == "experiment":
+        from .experiments import correctness_experiment
+
+        requests = None if args.until_quota else args.requests
+        if requests is not None and requests < 1:
+            raise ValueError("Expected a positive experiment request budget")
+        with exclusive(args.runs / "experiments"):
+            report = correctness_experiment(args.data, args.stage, args.runs, requests)
+        print(json.dumps(report, ensure_ascii=False))
+        return 0
+    if args.command == "stress":
+        return stress_command(args)
+    if args.command == "review-tree":
         print(
             json.dumps(
-                [
-                    b.describe()
-                    for b in partition(args.source.read_text(), args.source.suffix)
-                ],
+                decision_routes(
+                    read_model_source(args.source), suffix=args.source.suffix.lower()
+                ),
+                indent=2,
+            )
+        )
+        return 0
+    if args.command == "explain-run":
+        print(json.dumps(explain_run(args.run_dir, pair=args.pair), indent=2))
+        return 0
+    if args.command == "fibonacci":
+        report = build_fibonacci_suite(args.source, args.out, args.max_bytes)
+        print(f"{report['terms']} terms, {len(report['blocks'])} blocks in {args.out}")
+        return 0
+    if args.command == "blocks":
+        source = read_model_source(args.source)
+        units = (
+            review_units(source, args.source.suffix)[0]
+            if args.review_units
+            else partition(source, args.source.suffix)
+        )
+        print(
+            json.dumps(
+                [b.describe() for b in units],
                 ensure_ascii=False,
                 indent=2,
             )
