@@ -1,0 +1,82 @@
+{
+  "id": "201",
+  "statement": "# Low-cost scheduled routes\n\nFind the cheapest route for each independent query in a directed graph. A route must first minimize total toll. Among routes with the same minimum toll, minimize the number of edges.\n\n## Input\nThe first line contains `n m q` with `1 <= n <= 100`, `0 <= m <= 300`, and `1 <= q <= 100`. The next `m` lines contain `u v toll`, with both labels in `1..n` and `0 <= toll <= 1000`. Parallel edges and self-loops are allowed. The remaining `q` lines contain a start and destination, also in `1..n`.\n\n## Output\nFor each query print the minimum toll and corresponding number of edges, or `-1 -1` when no route exists. A vertex can reach itself at cost and length zero.\n",
+  "grammar": {
+    "kind": "rows",
+    "sections": [
+      {
+        "fields": [
+          {
+            "name": "n",
+            "min": 1,
+            "max": 100
+          },
+          {
+            "name": "m",
+            "min": 0,
+            "max": 300
+          },
+          {
+            "name": "q",
+            "min": 1,
+            "max": 100
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "u",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "v",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "toll",
+            "min": 0,
+            "max": 1000
+          }
+        ],
+        "repeat": "$m"
+      },
+      {
+        "fields": [
+          {
+            "name": "source",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "target",
+            "min": 1,
+            "max": "$n"
+          }
+        ],
+        "repeat": "$q"
+      }
+    ]
+  },
+  "complete": true,
+  "compare": {
+    "kind": "tokens"
+  },
+  "reference": "reference.py",
+  "solutions": {
+    "1": "variant-1.py",
+    "2": "variant-2.py",
+    "3": "variant-3.py",
+    "4": "variant-4.py",
+    "5": "variant-5.py"
+  },
+  "samples": [
+    {
+      "input": "3 3 1\n1 2 1\n2 3 1\n1 3 5\n1 3\n",
+      "output": "2 2\n"
+    }
+  ],
+  "seconds": 2
+}

@@ -8,15 +8,15 @@ from .contest import numeric, write
 from .inputs import INPUT_BYTES
 
 
-def load_suite(root):
+def load_suite(root, *, max_bytes=INPUT_BYTES):
     cases = defaultdict(list)
     for path in sorted(root.glob("*/*.in")):
         if not path.resolve().is_relative_to(root.resolve()):
             raise ValueError(f"Suite input is outside the input directory: {path}")
         pid = numeric(path.parent.name)
         with path.open("rb") as stream:
-            data = stream.read(INPUT_BYTES + 1)
-        if not 0 < len(data) <= INPUT_BYTES:
+            data = stream.read(max_bytes + 1)
+        if not 0 < len(data) <= max_bytes:
             raise ValueError(f"Empty or oversized suite input: {path}")
         cases[pid].append(data)
     return {pid: tuple(dict.fromkeys(inputs)) for pid, inputs in cases.items()}

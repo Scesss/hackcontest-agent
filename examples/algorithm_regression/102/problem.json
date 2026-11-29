@@ -1,0 +1,57 @@
+{
+  "id": "102",
+  "statement": "# Course prerequisites\n\nDecide whether all courses can be listed so that every prerequisite precedes its dependent course.\n\n## Input\n\nThe first line contains `n m`, the number of courses and declarations, with `1 <= n <= 100` and `0 <= m <= 300`. Every following line contains `u v`, meaning course `u` must precede course `v`. Labels belong to `1..n`. A declaration can be repeated, and a course may list itself as a prerequisite.\n\n## Output\n\nPrint `YES` if such an order exists or `NO` otherwise.\n",
+  "reference": "reference.py",
+  "solutions": {
+    "1": "variant-1.py",
+    "2": "variant-2.py",
+    "3": "variant-3.py",
+    "4": "variant-4.py",
+    "5": "variant-5.py"
+  },
+  "samples": [
+    {
+      "input": "4 4\n1 2\n1 3\n2 4\n3 4\n",
+      "output": "YES\n"
+    }
+  ],
+  "grammar": {
+    "kind": "rows",
+    "sections": [
+      {
+        "fields": [
+          {
+            "name": "n",
+            "min": 1,
+            "max": 100
+          },
+          {
+            "name": "m",
+            "min": 0,
+            "max": 300
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "u",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "v",
+            "min": 1,
+            "max": "$n"
+          }
+        ],
+        "repeat": "$m"
+      }
+    ]
+  },
+  "complete": true,
+  "compare": {
+    "kind": "tokens"
+  },
+  "seconds": 2
+}

@@ -6,7 +6,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from harness.enumeration import fibonacci_blocks
+from harness.enumeration import fibonacci_blocks, fibonacci_bucket_input
 from harness.model import DECIMAL_IO, FIBONACCI_SETUP, Model
 
 
@@ -78,6 +78,24 @@ def test_fibonacci_partition_includes_header_and_keeps_every_distinct_query():
     assert values == terms[1:]
     assert report["terms"] == len(terms)
     assert report["first_excluded_index"] == len(terms)
+
+
+@pytest.mark.parametrize(
+    "query,row,count",
+    [("last_hit", b"1304969544928657", 58823), ("short_miss", b"130", 249998)],
+)
+def test_fibonacci_bucket_inputs_scan_two_elements_and_fill_one_megabyte(
+    query, row, count
+):
+    data, scan = fibonacci_bucket_input(
+        {"modulus": 100000, "exponent": 5001, "query": query}
+    )
+    assert scan["bucket_size"] == scan["largest_bucket_size"] == 2
+    assert scan["residue"] == int(row) % 100000
+    assert scan["list_comparisons_upper_bound"] == 2 * count
+    assert data == f"{count}\n".encode() + (row + b"\n") * count
+    assert len(data) <= 1_000_000
+    assert len(f"{count + 1}\n") + (len(row) + 1) * (count + 1) > 1_000_000
 
 
 @pytest.mark.parametrize("raw", [b"1\n1\n", b"1\n2\n", b"1\n1\n2\n3\n5\n8\n13\n"])

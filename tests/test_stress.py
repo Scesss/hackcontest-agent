@@ -55,7 +55,8 @@ def test_stress_only_compares_after_confirming_generator_oracle(
     assert report["cases"][0]["candidates"] == {"1-1": "wrong_answer"}
     assert report["checked_cases"] == 2
     assert report["wrong_answer_pairs"] == ["1-1"]
-    assert sorted(p.name for p in out.iterdir()) == ["summary.json"]
+    assert sorted(p.name for p in out.iterdir()) == ["cases", "summary.json"]
+    assert (out / "cases" / "1-1.in").read_bytes() == b"1\n"
     assert json.loads((out / "summary.json").read_text()) == report
 
 

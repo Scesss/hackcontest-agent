@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .contest import save
+from .contest import save, write
 from .engine import Task
 from .sandbox import Program
 
@@ -137,6 +137,7 @@ def run_stress(manifest: Path, source: Path, out: Path, *, max_cases: int):
         result = generator.run(b"", GENERATOR_SECONDS)
         status = result.status
         cases = []
+        parsed = []
         if status == "ok":
             parsed = _load_cases(result.output, max_cases)
             if parsed is None:
@@ -159,5 +160,13 @@ def run_stress(manifest: Path, source: Path, out: Path, *, max_cases: int):
         "cases": cases,
     }
     out.mkdir(parents=True, exist_ok=False)
+    saved = set()
+    for record in cases:
+        for pair, verdict in record.get("candidates", {}).items():
+            if verdict != "wrong_answer" or pair in saved:
+                continue
+            case = parsed[record["index"] - 1]
+            write(out / "cases" / (pair + ".in"), case["input"].encode())
+            saved.add(pair)
     save(out / "summary.json", report)
     return report

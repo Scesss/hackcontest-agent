@@ -19,7 +19,7 @@ BINARY_REVIEW = (
     "inside its input bounds and choose array values on one side. Trace lo, mid, hi through "
     "the final update: does the interval shrink, and is the returned index valid in the caller?"
 )
-SEARCH_BOUND = r"\b(?:l|r|lo|hi|low|high|left|right)\b"
+SEARCH_BOUND = r"\b(?:l|r|lo|hi|lb|rb|low|high|left|right)\b"
 BINARY_SIGNAL = (
     r"\b(?:bisect\w*|(?:lower|upper)_bound|binary_search|midpoint)\b|\b(?:mid|middle)\s*=|"
     rf"{SEARCH_BOUND}\s*[+-]\s*{SEARCH_BOUND}\s*\)*\s*(?:/{{1,2}}\s*2|>>\s*1)\b"

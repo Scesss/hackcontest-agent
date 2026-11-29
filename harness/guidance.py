@@ -4,8 +4,10 @@ import ast
 import re
 
 from .algorithms import algorithm_reviews
+from .baseline import boundary_input
 from .blocks import SHORT, focused_source, partition, review_units
 from .distance import DISTANCE_REVIEW, PAIR_FORMAT, difference_lines, distance_inputs
+from .inputs import EXPANDED_INPUT_BYTES, INPUT_BYTES
 from .modular import (
     MODULO_REVIEW,
     PROBE_FORMAT,
@@ -14,8 +16,12 @@ from .modular import (
     modulus_definitions,
     probe_input,
 )
+from .probes import PROBE_TOOLS, SAMPLE_TOOLS, tool_applies, tool_cases
 from .review_tree import decision_routes, visible_routes
+from .rows import max_repeated_queries
+from .skills import select_skills
 from .source import read_model_source
+from .xor_probes import source_seed
 
 FLOAT_REVIEW = (
     "Check whether rounding changes a reachable branch and the final answer. "
@@ -138,7 +144,7 @@ def hints(source, suffix=""):
     return result
 
 
-def independent_reviews(task, sid, model, source, payload, log):
+def independent_reviews(task, sid, model, source, payload, log, *, reserve=1):
     from .model import NoModelReply, decimal_io_review
 
     pair = f"{task.id}-{sid}"
@@ -171,13 +177,17 @@ def independent_reviews(task, sid, model, source, payload, log):
         for line in check["lines"]
     }
     # Review the search loop even when only one block fits before synthesis.
+    limit = getattr(model, "block_review_limit", None)
+    reviewed = 0
     for unit in sorted(
         units, key=lambda u: not any(u.start <= i <= u.end for i in search_lines)
     ):
         if unit.id in reports:
             continue
-        if model.budget - model.calls.total() < 2:
-            break  # Reserve a request for the whole-program hypothesis.
+        if model.budget - model.calls.total() <= reserve or (
+            limit is not None and reviewed >= limit
+        ):
+            break
         request = {
             "goal": goal,
             "scope": unit.owner,
@@ -228,6 +238,7 @@ def independent_reviews(task, sid, model, source, payload, log):
         if decimal_hint:
             request["decimal_io_review"] = decimal_hint
         try:
+            reviewed += 1
             note = model.ask("block_review", f"{pair}:{unit.id}", request)
         except NoModelReply as exc:
             log(
@@ -288,9 +299,121 @@ def independent_reviews(task, sid, model, source, payload, log):
     return range(1, len(lines) + 1)
 
 
-def proposal(task, sid, model, action, log):
+def timing_routes(task, sid):
+    path = task.paths[sid]
+    return [
+        route
+        for route in decision_routes(
+            read_model_source(path),
+            statement=task.statement,
+            suffix=path.suffix.lower(),
+        )
+        if route.get("timing")
+    ]
+
+
+def timing_input_limit(task):
+    from .model import is_fibonacci_task
+
+    limit = getattr(task, "meta", {}).get("input_limit_bytes")
+    if type(limit) is int and limit > 0:
+        return min(limit, EXPANDED_INPUT_BYTES)
+    # Older imported Fibonacci manifests omit the official 1 MiB file limit.
+    return 1024**2 if is_fibonacci_task(task.statement) else EXPANDED_INPUT_BYTES
+
+
+def timing_input(task, params):
+    limit = timing_input_limit(task)
+    if "input_text" in params:
+        data = params["input_text"].encode()
+    elif params.get("boundary") == "maximum" and task.grammar and task.complete:
+        data = boundary_input(task.grammar, "maximum")
+    elif "repeat_row" in params:
+        recipe = params["repeat_row"]
+        row, count = recipe["row"], recipe["count"]
+        copies = recipe.get("copies", 1)
+        if (
+            not isinstance(row, str)
+            or not row.strip()
+            or not all(32 <= ord(char) <= 126 for char in row)
+            or type(copies) is not int
+            or copies < 1
+            or (copies != 1 and (len(row) != 1 or not row.isdigit()))
+        ):
+            raise ValueError("Invalid repeated row in timing input")
+        if count == "max":
+            max_count = recipe.get("max_count", limit)
+            if type(max_count) is not int or max_count < 1:
+                raise ValueError("Invalid query count limit")
+            count = min(max_count, max_repeated_queries(len(row) * copies, limit))
+        if type(count) is not int or not 1 <= count <= limit:
+            raise ValueError("Invalid query count in timing input")
+        header = f"{count}\n".encode("ascii")
+        if len(header) + (len(row) * copies + 1) * count > limit:
+            raise ValueError("Timing input exceeds the byte limit")
+        data = header + (row.encode("ascii") * copies + b"\n") * count
+    else:
+        raise ValueError(
+            "Expected a literal, maximum boundary or repeated-row timing input"
+        )
+    if not data or len(data) > limit:
+        raise ValueError("Timing input exceeds the byte limit or is empty")
+    return data
+
+
+def available_input_tools(task, observations, seed):
+    validator = getattr(task, "validator", None)
+    has_trusted_grammar = bool(
+        task.grammar and (getattr(task, "complete", False) or validator)
+    )
+    samples = getattr(task, "samples", ())
+    used = set(getattr(task, "input_tools_used", ()))
+    used.update(
+        item["tool"]
+        for item in observations
+        if item.get("verdict") == "match" and "tool" in item
+    )
+    return {
+        name: description
+        for name, description in PROBE_TOOLS.items()
+        if name not in used
+        and (name != "xor_seeded_ties" or seed is not None)
+        and tool_applies(name, task.grammar, task.statement)
+        and (
+            bool(samples) and (has_trusted_grammar or validator)
+            if name in SAMPLE_TOOLS
+            else has_trusted_grammar
+        )
+    }
+
+
+def proposed_tool(task, sid, params, offered, log, seed):
+    name = params["tool"]
+    if set(params) != {"tool"} or not isinstance(name, str) or name not in offered:
+        raise ValueError("Expected one available input tool and no other parameters")
+    data = list(
+        tool_cases(
+            task.grammar,
+            name,
+            max_bytes=timing_input_limit(task),
+            samples=getattr(task, "samples", ()),
+            statement=task.statement,
+            seed=seed,
+        )
+    )
+    if hasattr(task, "input_tools_used"):
+        task.input_tools_used.add(name)
+    if not data:
+        observation = {"verdict": "tool_no_input", "tool": name}
+        task.history[sid].append(observation)
+        log("proposal_feedback", pair=f"{task.id}-{sid}", **observation)
+    return data
+
+
+def proposal(task, sid, model, action, log, *, runtime_routes=(), review_reserve=1):
     pair = f"{task.id}-{sid}"
     source = read_model_source(task.paths[sid])
+    seed = source_seed(source)
     suffix = task.paths[sid].suffix.lower()
     numbered = "\n".join(
         f"{i}: {line}" for i, line in enumerate(source.splitlines(), 1)
@@ -314,8 +437,71 @@ def proposal(task, sid, model, action, log):
             if getattr(task, "checker", None)
             else task.rule.get("kind")
         )
+    if action == "timing":
+        payload.update(
+            time_limit_seconds=task.seconds,
+            local_input_byte_limit=timing_input_limit(task),
+            grammar_complete=task.complete,
+            runtime_routes=runtime_routes,
+            observations=task.history[sid][-6:],
+            input_tools=available_input_tools(task, task.history[sid], seed),
+        )
+        reply = model.ask(action, pair, payload)
+        if reply.get("status") == "no_case":
+            reason = reply.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError("A no_case reply needs a brief reason")
+            note = {"origin": "timing", "verdict": "no_case", "reason": reason}
+            task.history[sid].append(note)
+            log("review_without_input", pair=pair, **note)
+            return None, reply
+        line = reply.get("line")
+        if type(line) is not int or not 1 <= line <= len(source.splitlines()):
+            raise ValueError("Expected a source line for the timing hypothesis")
+        params = reply["params"]
+        fields = {}
+        if "tool" in params:
+            data = proposed_tool(task, sid, params, payload["input_tools"], log, seed)
+            log("timing_hypothesis", pair=pair, reply=reply, generated=len(data))
+            return data, reply
+        if "fibonacci_bucket" in params:
+            from .enumeration import fibonacci_bucket_input
+            from .model import is_fibonacci_task
+
+            if not is_fibonacci_task(task.statement):
+                raise ValueError("Fibonacci bucket inputs require the Fibonacci task")
+            data, fields["bucket_scan"] = fibonacci_bucket_input(
+                params["fibonacci_bucket"], max_bytes=timing_input_limit(task)
+            )
+        else:
+            data = timing_input(task, params)
+        log("timing_hypothesis", pair=pair, reply=reply, size_bytes=len(data), **fields)
+        return data, reply
     sites = modulo_sites(source, task.paths[sid].suffix)
     observations = task.history[sid] if action == "hypothesis" else ()
+    timing = next(
+        (item for item in reversed(observations) if item.get("origin") == "timing"),
+        None,
+    )
+    modular_focus = (
+        action == "hypothesis"
+        and sites
+        and timing is not None
+        and not any(item.get("origin") == "modular" for item in observations)
+    )
+    if modular_focus:
+        payload["modular_focus"] = {
+            k: timing[k]
+            for k in (
+                "verdict",
+                "reason",
+                "size_bytes",
+                "reference_seconds",
+                "seconds",
+                "python_digit_limit",
+            )
+            if k in timing
+        }
     if sites:
         payload.update(
             remainder_sites=sites,
@@ -348,18 +534,47 @@ def proposal(task, sid, model, action, log):
     )
     if getattr(model, "functional_only", False):
         routes = [route for route in routes if route["mode"] == "functional"]
-    if routes:
+    if routes and not modular_focus:
         payload["review_routes"] = routes
     visible = None
     if action == "hypothesis":
+        payload["review_skills"] = select_skills(
+            task.statement, source, grammar=payload["grammar"]
+        )
+        if log and getattr(model, "live", False):
+            log(
+                "review_skills",
+                pair=pair,
+                skills=[skill["id"] for skill in payload["review_skills"]],
+            )
+        payload["input_tools"] = available_input_tools(task, observations, seed)
+        if getattr(model, "iterative_review", False):
+            previous_inputs = dict.fromkeys(
+                item["input"]
+                for item in observations
+                if item.get("input")
+                and (
+                    item.get("verdict") == "already_checked"
+                    or (
+                        item.get("origin") == "hypothesis"
+                        and item.get("verdict") == "match"
+                    )
+                )
+            )
+            if previous_inputs:
+                payload["already_tested_inputs"] = list(previous_inputs)[-4:]
         payload.update(
             observations=observations,
             prior_hypotheses=sorted(task.hypotheses[sid]),
         )
         if getattr(task, "known_failure", False):
             payload["known_failure"] = True
-        if model.supports_block_reviews(pair):
-            visible = independent_reviews(task, sid, model, source, payload, log)
+        if modular_focus:
+            visible = range(1, len(source.splitlines()) + 1)
+        elif model.supports_block_reviews(pair):
+            visible = independent_reviews(
+                task, sid, model, source, payload, log, reserve=review_reserve
+            )
         elif len(source.splitlines()) > SHORT:
             blocks = partition(source, task.paths[sid].suffix)
             if len(blocks) > 1:
@@ -407,9 +622,13 @@ def proposal(task, sid, model, action, log):
                 payload["candidate"] = "\n".join(
                     f"{i}: {lines[i - 1]}" for i in sorted(visible)
                 )
-    if routes:
+    if routes and not modular_focus:
         payload["review_routes"] = visible_routes(routes, visible)
     reply = model.ask(action, pair, payload)
+    if modular_focus:
+        note = {"origin": "modular", "verdict": "reviewed"}
+        task.history[sid].append(note)
+        log("modular_review", pair=pair, **note)
     if action == "hypothesis" and getattr(model, "functional_only", False):
         shown = payload.get("review_routes", ())
         if reply.get("review_path") not in [route["path"] for route in shown]:
@@ -449,7 +668,9 @@ def proposal(task, sid, model, action, log):
     invalid_text = not all(
         isinstance(text, str) and text.strip() for text in (explanation, prediction)
     )
-    if invalid_line or invalid_text:
+    if invalid_line and getattr(model, "iterative_review", False) and not invalid_text:
+        log("unverified_source_citation", pair=pair, line=line)
+    elif invalid_line or invalid_text:
         if getattr(model, "functional_only", False):
             observation = {
                 "verdict": "invalid_source_line"
@@ -462,10 +683,28 @@ def proposal(task, sid, model, action, log):
     explanation = explanation.strip()
     # A corrected input can test the same hypothesis. The runner deduplicates by input bytes.
     params = reply["params"]
-    if "distance_probe" in params:
+    if "tool" in params:
+        data = proposed_tool(task, sid, params, payload["input_tools"], log, seed)
+    elif "distance_probe" in params:
         data = distance_inputs(params["input_text"], params["distance_probe"])
     elif "congruence" in params:
         data = probe_input(params["input_text"], params["congruence"])
+    elif "input_texts" in params and payload.get("already_tested_inputs"):
+        inputs = params["input_texts"]
+        if (
+            set(params) != {"input_texts"}
+            or not isinstance(inputs, list)
+            or not 1 <= len(inputs) <= 3
+            or not all(
+                isinstance(value, str) and 0 < len(value.encode()) <= INPUT_BYTES
+                for value in inputs
+            )
+        ):
+            raise ValueError("Expected one to three complete small inputs")
+        data = [
+            (f"qwen_alternative_{i}", value.encode())
+            for i, value in enumerate(dict.fromkeys(inputs), 1)
+        ]
     elif "input_text" in params:
         data = params["input_text"].encode()
     elif "values" in params and task.grammar:

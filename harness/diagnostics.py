@@ -26,6 +26,7 @@ DIAGNOSTIC_STAGES = {
     "baseline_skipped": "schema",
     "baseline_rejected": "input",
     "model_skip": "model",
+    "timing_parser_limit": "execution",
     "block_review_invalid": "model",
     "block_review_unavailable": "model",
     "validator_rejected": "input",

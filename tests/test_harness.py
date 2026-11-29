@@ -316,3 +316,197 @@ def test_runner_failure_modes(tmp_path):
     bad = tmp_path / "bad.cpp"
     bad.write_text("invalid example")
     assert Program(bad, cache).run(b"", 2).status == "compile_error"
+
+
+@pytest.mark.parametrize("live_tool", [False, True])
+def test_deterministic_inputs_reach_the_differential_checker(
+    tmp_path, monkeypatch, live_tool
+):
+    for name in ("reference", "first", "second"):
+        (tmp_path / f"{name}.py").write_text("print(input())\n")
+
+    def run(program, data, seconds):
+        value = int(data)
+        wrong = program.path.stem in {"first", "second"} and value == 10**9
+        return Result("ok", str(0 if wrong else value))
+
+    monkeypatch.setattr(Program, "run", run)
+    manifest = tmp_path / "problem.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "id": "1",
+                "statement": "Echo one integer from 1 to 1000000000.",
+                "reference": "reference.py",
+                "solutions": {"1": "first.py", "2": "second.py"},
+                "grammar": {"kind": "integer", "value": [1, 10**9]},
+                "complete": True,
+                "compare": {"kind": "tokens"},
+            }
+        )
+    )
+    model = Model(live=live_tool, budget=int(live_tool))
+    queue = None
+    if live_tool:
+        monkeypatch.setenv("TEAM_API_KEY", "mock-team-key")
+
+        def respond(request, key, name):
+            assert name == "hypothesis:1-1"
+            body = json.loads(request.data)
+            payload = json.loads(body["messages"][1]["content"])
+            assert payload["review_skills"][0]["id"] == "boundaries"
+            assert "boundary_maximum" in payload["input_tools"]
+            reply = {
+                "line": 1,
+                "hypothesis": "The maximum is mishandled.",
+                "prediction": "The variant prints zero.",
+                "params": {"tool": "boundary_maximum"},
+            }
+            model.calls[name] += 1
+            return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+
+        monkeypatch.setattr(model, "_send", respond)
+        queue = Outbox(tmp_path / "state.sqlite", None)
+    out = tmp_path / "run"
+    try:
+        report = evaluate(
+            [manifest],
+            out,
+            tmp_path / "cache",
+            model,
+            "guided",
+            6,
+            1,
+            27,
+            outbox=queue,
+            deterministic_first=not live_tool,
+        )
+        origin = "hypothesis" if live_tool else "deterministic"
+        assert report["found"] == {"1-1": origin, "1-2": origin}
+        assert report["model_requests"] == int(live_tool)
+        assert (out / "cases/1-1.in").read_bytes() == b"1000000000\n"
+        assert (out / "cases/1-2.in").read_bytes() == b"1000000000\n"
+        if queue:
+            assert queue.summary() == {"pending": 2}
+    finally:
+        if queue:
+            queue.db.close()
+
+
+def test_contest_search_queues_deterministic_first_and_asks_only_remaining(
+    tmp_path, monkeypatch
+):
+    for name in ("reference", "maximum_bug", "middle_bug"):
+        (tmp_path / f"{name}.py").write_text("print(input())\n")
+    manifest = tmp_path / "problem.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "id": "1",
+                "statement": "Echo an integer from 1 to 1000000000.",
+                "reference": "reference.py",
+                "solutions": {"1": "maximum_bug.py", "2": "middle_bug.py"},
+                "grammar": {"kind": "integer", "value": [1, 10**9]},
+                "complete": True,
+                "compare": {"kind": "tokens"},
+            }
+        )
+    )
+
+    def run(program, data, seconds):
+        value = int(data)
+        wrong = {"maximum_bug": 10**9, "middle_bug": 1337}.get(
+            program.path.stem
+        ) == value
+        return Result("ok", str(0 if wrong else value))
+
+    monkeypatch.setattr(Program, "run", run)
+    queue = Outbox(tmp_path / "state.sqlite", None)
+
+    class StubModel(Model):
+        def ask(self, action, pair, payload):
+            assert (action, pair) == ("hypothesis", "1-2")
+            assert queue.known("1-1")
+            assert not queue.known("1-2")
+            self.calls[f"{action}:{pair}"] += 1
+            return {
+                "line": 1,
+                "hypothesis": "The variant discards the value 1337.",
+                "prediction": "Zero appears in place of 1337.",
+                "params": {"input_text": "1337\n"},
+            }
+
+    try:
+        report = evaluate(
+            [manifest],
+            tmp_path / "run",
+            tmp_path / "cache",
+            StubModel(live=True, budget=1),
+            "guided",
+            3,
+            1,
+            27,
+            outbox=queue,
+            deterministic_first=True,
+        )
+        assert report["found"] == {"1-1": "deterministic", "1-2": "hypothesis"}
+        assert report["model_requests"] == 1
+        stored = dict(queue.db.execute("SELECT pair, provenance FROM cases"))
+        assert json.loads(stored["1-1"])["provider"] == "deterministic"
+        assert json.loads(stored["1-2"])["provider"] == "live-qwen"
+        assert queue.summary() == {"pending": 2}
+    finally:
+        queue.db.close()
+
+
+def test_hybrid_reserves_hypotheses_for_open_pairs(tmp_path, monkeypatch):
+    code = "def read():\n    return int(input())\n\ndef emit(n):\n    print(n)\n\nemit(read())\n"
+    for name in ("reference", "candidate1", "candidate2"):
+        (tmp_path / f"{name}.py").write_text(code)
+    manifest = tmp_path / "problem.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "id": "1",
+                "statement": "Echo an integer from 1 to 10.",
+                "reference": "reference.py",
+                "solutions": {"1": "candidate1.py", "2": "candidate2.py"},
+                "grammar": {"kind": "integer", "value": [1, 10]},
+                "complete": True,
+                "compare": {"kind": "tokens"},
+            }
+        )
+    )
+
+    def run(program, data, seconds):
+        value = int(data)
+        wrong = program.path.stem == f"candidate{value}"
+        return Result("ok", str(0 if wrong else value))
+
+    monkeypatch.setattr(Program, "run", run)
+
+    class StubModel(Model):
+        def ask(self, action, pair, payload):
+            assert action == "hypothesis"
+            self.calls[f"{action}:{pair}"] += 1
+            value = pair[-1]
+            return {
+                "line": 5,
+                "hypothesis": f"The variant prints zero for {value}.",
+                "prediction": "Zero instead of the input value.",
+                "params": {"input_text": value + "\n"},
+            }
+
+    report = evaluate(
+        [manifest],
+        tmp_path / "run",
+        tmp_path / "cache",
+        StubModel(live=True, budget=2, timing_review=False),
+        "guided",
+        0,
+        1,
+        27,
+        deterministic_first=True,
+    )
+    assert report["found"] == {"1-1": "hypothesis", "1-2": "hypothesis"}
+    assert report["model_requests"] == 2

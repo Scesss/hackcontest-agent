@@ -1,0 +1,77 @@
+{
+  "id": "104",
+  "statement": "# Inclusive range ledger\n\nAn array supports adding an amount to every element of a range and reading the current sum on a range.\n\n## Input\n\nThe first line contains `n q` with `1 <= n,q <= 200`. The next line contains `n` initial values between `-1000` and `1000`. Each of the next `q` lines contains four integers `kind a b delta`, with `kind` equal to 1 or 2, `a,b` in `1..n`, and `delta` between `-1000` and `1000`. Endpoints can be in either order. The range includes both endpoints.\n\nOperation 1 adds `delta` to each element of the range. Operation 2 reads its sum, ignoring the fourth field.\n\n## Output\n\nPrint one sum per operation 2, in the order in which the queries occur.\n",
+  "reference": "reference.py",
+  "solutions": {
+    "1": "variant-1.py",
+    "2": "variant-2.py",
+    "3": "variant-3.py",
+    "4": "variant-4.py",
+    "5": "variant-5.py"
+  },
+  "samples": [
+    {
+      "input": "3 2\n0 4 5\n1 1 1 2\n2 1 3 0\n",
+      "output": "11\n"
+    }
+  ],
+  "grammar": {
+    "kind": "rows",
+    "sections": [
+      {
+        "fields": [
+          {
+            "name": "n",
+            "min": 1,
+            "max": 200
+          },
+          {
+            "name": "q",
+            "min": 1,
+            "max": 200
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "initial",
+            "min": -1000,
+            "max": 1000,
+            "count": "$n"
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "kind",
+            "min": 1,
+            "max": 2
+          },
+          {
+            "name": "a",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "b",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "delta",
+            "min": -1000,
+            "max": 1000
+          }
+        ],
+        "repeat": "$q"
+      }
+    ]
+  },
+  "complete": true,
+  "compare": {
+    "kind": "tokens"
+  },
+  "seconds": 2
+}

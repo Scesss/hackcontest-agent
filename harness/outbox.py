@@ -38,10 +38,12 @@ def progress_pairs(reply):
 
 class Outbox:
     def __init__(self, path, client, clock=time.time):
+        self.database = path
         self.db = sqlite3.connect(path)
         self.client = client
         self.clock = clock
         self.next_poll = 0
+        self.last_polled = 0
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS cases (
                 pair TEXT, digest TEXT, input BLOB, state TEXT, batch TEXT, provenance TEXT NOT NULL,
@@ -70,24 +72,56 @@ class Outbox:
             ).fetchone()
         )
 
-    def add(self, pair, data, provenance):
-        if (
-            not provenance
-            or provenance.get("provider") != "live-qwen"
-            or not provenance.get("reply")
-        ):
-            raise ValueError("Only a live Qwen proposal can enter the submission queue")
-        if not PAIR.fullmatch(pair):
+    def add(self, pair, data, provenance, *, fallback=False):
+        if not isinstance(pair, str) or not PAIR.fullmatch(pair):
             raise ValueError("Invalid pair id")
+        proof = provenance if isinstance(provenance, dict) else {}
+        provider = proof.get("provider")
+        probe = proof.get("probe")
+        live = provider == "live-qwen" and proof.get("reply")
+        generated = (
+            provider == "deterministic"
+            and isinstance(probe, str)
+            and probe.strip()
+            and proof.get("generated_for") == pair.split("-", 1)[0]
+        )
+        if not (live or generated):
+            raise ValueError(
+                "Submission requires a live Qwen reply or deterministic probe"
+            )
         digest = hashlib.sha256(data).hexdigest()
         with self.db:
-            if self.known(pair):
+            if self.known(pair) or (
+                fallback
+                and self.db.execute(
+                    "SELECT 1 FROM cases WHERE pair=? AND state='fallback'", (pair,)
+                ).fetchone()
+            ):
                 return False
             inserted = self.db.execute(
-                "INSERT OR IGNORE INTO cases VALUES (?,?,?,'pending',NULL,?)",
-                (pair, digest, data, json.dumps(provenance, ensure_ascii=False)),
+                "INSERT INTO cases VALUES (?,?,?,?,NULL,?) "
+                "ON CONFLICT(pair,digest) DO UPDATE SET state='pending', provenance=excluded.provenance "
+                "WHERE cases.state='fallback' AND excluded.state='pending'",
+                (
+                    pair,
+                    digest,
+                    data,
+                    "fallback" if fallback else "pending",
+                    json.dumps(provenance, ensure_ascii=False),
+                ),
             )
         return inserted.rowcount == 1
+
+    def promote_fallbacks(self):
+        """Queue one runtime proof for each pair with no preferred submission."""
+        with self.db:
+            self.db.execute(
+                "UPDATE cases SET state='pending' WHERE rowid IN ("
+                "SELECT min(f.rowid) FROM cases AS f WHERE f.state='fallback' "
+                "AND NOT EXISTS (SELECT 1 FROM accepted WHERE pair=f.pair) "
+                "AND NOT EXISTS (SELECT 1 FROM cases AS c WHERE c.pair=f.pair "
+                "AND c.state IN ('pending','sent','review','accepted')) GROUP BY f.pair)"
+            )
 
     def _prepare(self):
         old = self.db.execute(
@@ -124,23 +158,27 @@ class Outbox:
 
     def pump(self, spool):
         now = self.clock()
-        if now >= self.next_poll:
-            self.next_poll = now + 5
-            for key, sid in self.db.execute(
-                "SELECT key,sid FROM batches WHERE state='sent'"
-            ).fetchall():
-                self._record(key, self.client("status", sid))
         last = self.db.execute(
             "SELECT val FROM meta WHERE key='last_attempt'"
         ).fetchone()
-        if last and now < last[0] + 30:
+        if (not last or now >= last[0] + 30) and (prepared := self._prepare()):
+            self._submit(spool, now, *prepared)
             return
-        prepared = self._prepare()
-        if not prepared:
+        if now < self.next_poll:
             return
+        self.next_poll = now + 5
+        batch = self.db.execute(
+            "SELECT rowid,key,sid FROM batches WHERE state='sent' "
+            "ORDER BY (rowid<=?),rowid LIMIT 1",
+            (self.last_polled,),
+        ).fetchone()
+        if batch:
+            self.last_polled, key, sid = batch
+            self._record(key, self.client("status", sid))
+
+    def _submit(self, spool, now, key, payload):
         from .contest import write
 
-        key, payload = prepared
         path = spool / (key + ".zip")
         write(path, payload)
         with self.db:

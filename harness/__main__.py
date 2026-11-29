@@ -2,10 +2,11 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -112,6 +113,27 @@ def options():
         action="store_true",
         help="Try numeric inputs at the task's upper bounds before guided review",
     )
+    run.add_argument(
+        "--deterministic-first",
+        action="store_true",
+        help="Try bounded deterministic inputs in a local or guided run",
+    )
+    run.add_argument(
+        "--record-timeouts",
+        action="store_true",
+        help="Record repeated local timeouts when the reference finishes",
+    )
+    run.add_argument(
+        "--python-unlimited",
+        action="store_true",
+        default=True,
+        help=argparse.SUPPRESS,
+    )
+    run.add_argument(
+        "--functional-only",
+        action="store_true",
+        help="Spend Qwen requests on incorrect answers and skip timing analysis",
+    )
     for command in (run, bench):
         command.add_argument("manifests", nargs="*", type=Path, default=[EXAMPLE])
         models = command.add_mutually_exclusive_group()
@@ -119,7 +141,41 @@ def options():
         models.add_argument("--live", action="store_true")
     contest = sub.add_parser(
         "contest",
-        help="Fetch tasks, evaluate and automatically submit confirmed wrong answers",
+        help="Check generated inputs first, then ask Qwen for remaining variants and submit confirmed wrong answers",
+    )
+    contest.add_argument("inputs", nargs="*", type=Path, metavar="TASK_OR_ZIP")
+    contest.add_argument("--stage", choices=["online", "final"], default="final")
+    contest.add_argument("--data", type=Path, default=Path("contest-data"))
+    contest.add_argument(
+        "--problem",
+        type=numeric,
+        action="append",
+        help="Select a problem id; repeat to select several",
+    )
+    contest.add_argument("--jobs", type=int, default=3, help="Concurrent task workers")
+    contest.add_argument(
+        "--model-jobs", type=int, default=3, help="Concurrent Qwen requests per key"
+    )
+    contest.add_argument(
+        "--time-limit", type=float, help="Shorten the 360/1800 second wall-clock limit"
+    )
+    contest.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Use local tasks without opening the contest submission queue",
+    )
+    contest.add_argument(
+        "--live", action="store_true", help="Enable Qwen explicitly in a dry run"
+    )
+    contest.add_argument(
+        "--record-timeouts",
+        action="store_true",
+        help="Record repeated local timeouts in a dry run",
+    )
+    contest.add_argument(
+        "--wa-only",
+        action="store_true",
+        help="Only enqueue wrong answers from this run",
     )
     for command in (run, contest):
         command.add_argument(
@@ -133,14 +189,16 @@ def options():
     resume = sub.add_parser(
         "resume", help="Process previously persisted submission batches"
     )
-    for command in (contest, sync, resume):
+    for command in (sync, resume):
         command.add_argument("--stage", choices=["online", "final"], required=True)
         command.add_argument("--data", type=Path, default=Path("contest-data"))
     for command in (contest, sync):
         command.add_argument(
             "--archive", type=Path, help="Official problems.zip from the team dashboard"
         )
-        command.add_argument("--problem", help="A single official problem number")
+    sync.add_argument(
+        "--problem", type=numeric, help="A single official problem number"
+    )
     for command in (run, bench, contest):
         command.add_argument(
             "--dp-hints",
@@ -181,7 +239,15 @@ def run_engine(args, manifests, outbox=None, tick=None):
     print(f"Run: {out}", flush=True)
 
     def execute(selected, folder, shared=None):
-        model = Model(replay, live, args.requests, dp_hints=args.dp_hints)
+        functional_only = getattr(args, "functional_only", False)
+        model = Model(
+            replay,
+            live,
+            args.requests,
+            dp_hints=args.dp_hints,
+            functional_only=functional_only,
+            timing_review=not functional_only,
+        )
         return evaluate(
             manifests,
             folder,
@@ -195,6 +261,10 @@ def run_engine(args, manifests, outbox=None, tick=None):
             tick,
             shared_specs=shared,
             boundary_first=getattr(args, "boundary_first", False),
+            deterministic_first=getattr(args, "deterministic_first", False)
+            or (selected == "guided" and live and args.command in {"run", "contest"}),
+            record_timeouts=getattr(args, "record_timeouts", False),
+            unlimited_python=getattr(args, "python_unlimited", True),
         )
 
     if args.command == "bench":
@@ -278,7 +348,146 @@ def stress_command(args):
     return 0 if report["checked_cases"] else 2
 
 
+def contest_command(args, started):
+    from .competition import WorkerSettings, run_tasks
+    from .contest_inputs import resolve_inputs
+
+    if args.archive and args.inputs:
+        raise ValueError("Pass the archive as either a positional input or --archive")
+    inputs = args.inputs or ([args.archive] if args.archive else [])
+    if args.dry_run and not inputs:
+        raise ValueError("Dry runs require local tasks or an archive")
+    if args.record_timeouts and not args.dry_run:
+        raise ValueError("--record-timeouts is a local diagnostic; use --dry-run")
+    if not 1 <= args.jobs <= 16 or not 1 <= args.model_jobs <= 16:
+        raise ValueError("Expected task and model concurrency in 1..16")
+    if args.requests > 100_000:
+        raise ValueError("Expected a contest request budget of at most 100000")
+    if args.time_limit is not None and not (
+        math.isfinite(args.time_limit) and args.time_limit > 0
+    ):
+        raise ValueError("Expected a positive --time-limit in seconds")
+    if not math.isfinite(args.wait) or args.wait < 0:
+        raise ValueError("Expected a non-negative --wait in seconds")
+
+    single_hint = len(set(args.problem or ())) == 1 or (
+        len(inputs) == 1 and inputs[0].suffix.lower() == ".json"
+    )
+    limit = min(360 if single_hint else 1800, args.time_limit or 1800)
+    deadline = started + limit
+    stage = args.data / args.stage
+    spool = (
+        None
+        if args.dry_run
+        else stage / "outbox-qwen" / hashlib.sha256(token().encode()).hexdigest()[:16]
+    )
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    output = args.runs / stamp
+    skipped = {}
+    with exclusive(spool) if spool is not None else nullcontext():
+        client = None if args.dry_run else Client(args.data, deadline=deadline)
+        if inputs:
+            manifests = resolve_inputs(inputs, stage, only=args.problem)
+        else:
+            manifests = download(client, stage, args.problem)
+            skipped.update(json.loads((stage / "import-errors.json").read_text()))
+        if not manifests:
+            raise ValueError("No runnable contest tasks found")
+        limit = min(limit, 360 if len(manifests) == 1 else 1800)
+        deadline = started + limit
+        if client is not None:
+            client.deadline = deadline
+        buffer = min(limit / 4, max(2, min(45, args.wait)))
+        search_deadline = deadline - buffer
+        live = not args.dry_run or args.live
+        settings = WorkerSettings(
+            jobs=min(args.jobs, len(manifests)),
+            model_jobs=min(args.model_jobs, args.jobs, len(manifests)),
+            requests=args.requests if live else 0,
+            probes=args.budget,
+            rounds=None if args.until_confirmed else args.rounds,
+            seed=args.seed,
+            live=live,
+            dp_hints=args.dp_hints,
+            record_timeouts=args.record_timeouts,
+            submit_runtime=not args.wa_only and not args.dry_run,
+        )
+        queue = Outbox(spool / "state.sqlite", client) if spool is not None else None
+        next_tick = 0.0
+        search_finished = False
+
+        def tick():
+            nonlocal next_tick
+            now = time.monotonic()
+            if now >= deadline or now < next_tick:
+                return
+            if search_finished and settings.submit_runtime:
+                queue.promote_fallbacks()
+            if not queue.active():
+                return
+            next_tick = now + 0.5
+            try:
+                queue.pump(spool)
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f"Queue retained: {exc}", file=sys.stderr)
+                next_tick = now + 5
+
+        def refresh():
+            if time.monotonic() >= deadline:
+                return
+            try:
+                queue.refresh()
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f"Queue retained: {exc}", file=sys.stderr)
+
+        try:
+            if queue is not None:
+                refresh()
+            print(f"Run: {output}", flush=True)
+            result = run_tasks(
+                manifests,
+                output,
+                args.runs / "cache",
+                settings,
+                search_deadline,
+                deadline,
+                queue=queue,
+                tick=tick if queue is not None else None,
+            )
+            pending = False
+            if queue is not None:
+                search_finished = True
+                poll_until = min(deadline, time.monotonic() + args.wait)
+                next_tick = 0.0
+                tick()
+                while queue.active() and time.monotonic() < poll_until:
+                    time.sleep(max(0, min(0.5, poll_until - time.monotonic())))
+                    tick()
+                refresh()
+                pending = queue.active()
+                result.update(outbox=queue.summary(), pending=pending, spool=str(spool))
+            result.update(
+                wall_seconds=round(time.monotonic() - started, 4),
+                time_limit_seconds=limit,
+                skipped_tasks={**skipped, **result["skipped_tasks"]},
+            )
+            save(output / "summary.json", result)
+            print(json.dumps(result, ensure_ascii=False))
+            return (
+                2
+                if result["skipped_tasks"]
+                or result["deadline_reached"]
+                or pending
+                or result.get("outbox", {}).get("review")
+                else 0
+            )
+        finally:
+            if queue is not None:
+                queue.db.close()
+
+
 def main():
+    started = time.monotonic()
     args = options()
     if args.command == "sweep":
         from .experiments import local_sweep
@@ -342,6 +551,8 @@ def main():
     if args.command in {"run", "bench"}:
         result = run_engine(args, args.manifests)
         return 2 if result["skipped_tasks"] else 0
+    if args.command == "contest":
+        return contest_command(args, started)
     data = args.data / args.stage
     client = None if args.command == "fetch" and args.archive else Client(args.data)
 
@@ -366,19 +577,13 @@ def main():
                 nonlocal next_try
                 if time.monotonic() < next_try:
                     return
+                queue.promote_fallbacks()
                 try:
                     queue.pump(spool)
                 except (OSError, RuntimeError, TimeoutError) as exc:
                     print(f"Queue retained: {exc}", file=sys.stderr)
                     next_try = time.monotonic() + 30
 
-            skipped = {}
-            if args.command == "contest":
-                manifests = fetch_tasks()
-                skipped = json.loads((data / "import-errors.json").read_text())
-                skipped.update(
-                    run_engine(args, manifests, queue, tick)["skipped_tasks"]
-                )
             tick()
             deadline = time.monotonic() + args.wait
             while queue.active() and time.monotonic() < deadline:
@@ -394,9 +599,7 @@ def main():
                     }
                 )
             )
-            return (
-                2 if skipped or queue.active() or queue.summary().get("review") else 0
-            )
+            return 2 if queue.active() or queue.summary().get("review") else 0
         finally:
             queue.db.close()
 

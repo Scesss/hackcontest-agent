@@ -4,16 +4,19 @@ import hashlib
 import json
 import tempfile
 import zipfile
+from collections import defaultdict
 from decimal import Decimal
 from pathlib import Path
 
 from .model import (
     FIBONACCI_DIGITS,
+    FIBONACCI_INPUT_BYTES,
     FIBONACCI_SETUP,
     MODEL,
     Model,
     NoModelReply,
 )
+from .rows import max_repeated_queries
 from .sandbox import container
 
 # Buffer the model program's output inside the sandbox before exposing it to the host.
@@ -32,6 +35,74 @@ with tempfile.TemporaryFile() as data, tempfile.TemporaryFile() as err:
     data.seek(0)
     shutil.copyfileobj(data, sys.stdout.buffer)
 """
+
+
+def fibonacci_bucket_input(recipe, max_bytes=FIBONACCI_INPUT_BYTES):
+    """Reproduce a growing Fibonacci list per residue and pack a full-scan input."""
+    modulus, exponent, query = (recipe[k] for k in ("modulus", "exponent", "query"))
+    if (
+        type(modulus) is not int
+        or not 1 <= modulus <= 1_000_000
+        or type(exponent) is not int
+        or not 1 <= exponent <= FIBONACCI_DIGITS + 1
+        or query not in ("last_hit", "short_miss")
+    ):
+        raise ValueError("Invalid Fibonacci bucket timing recipe")
+
+    buckets = defaultdict(list, {1 % modulus: [(2, 1)]})
+    previous = value = 1
+    index = 2
+    stop = 10**exponent
+    while value < stop:
+        previous, value = value, previous + value
+        index += 1
+        buckets[value % modulus].append((index, value))
+
+    index = None
+    if query == "last_hit":
+        legal = 10**FIBONACCI_DIGITS
+        residue, terms = max(
+            (
+                (residue, terms)
+                for residue, terms in buckets.items()
+                if terms[-1][1] < legal
+            ),
+            key=lambda pair: (len(pair[1]), -pair[1][-1][1]),
+            default=(None, ()),
+        )
+        if not terms:
+            raise ValueError(
+                "The last Fibonacci term of each bucket exceeds the input limit"
+            )
+        index, value = terms[-1]
+    else:
+        misses = []
+        for residue, terms in buckets.items():
+            value = residue
+            while any(term == value for _, term in terms):
+                value += modulus
+            count = max_repeated_queries(len(str(value)), max_bytes)
+            misses.append((count * len(terms), len(terms), -value))
+        _, _, negative_value = max(misses)
+        value = -negative_value
+        residue = value % modulus
+        terms = buckets[residue]
+
+    row = str(Decimal(value)).encode("ascii")
+    count = max_repeated_queries(len(row), max_bytes)
+    if count == 0:
+        raise ValueError("The byte limit cannot hold one Fibonacci query")
+    data = f"{count}\n".encode("ascii") + (row + b"\n") * count
+    return data, {
+        "query": query,
+        "residue": residue,
+        "bucket_size": len(terms),
+        "largest_bucket_size": max(map(len, buckets.values())),
+        "digits": len(row),
+        "queries": count,
+        "list_comparisons_upper_bound": count * len(terms),
+        **({"fibonacci_index": index} if index is not None else {"value": value}),
+    }
 
 
 def fibonacci_blocks(stream, archive, *, digits, max_bytes, max_queries):

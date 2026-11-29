@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import urllib.request
 
+from .deadline import bounded_timeout
 from .model import ORIGIN, token
 
 CLIENT_SHA = "587902fedd2608b64f5b72ded809094d42238b4f92019995ecfc96ea096e751e"
@@ -26,10 +28,13 @@ def save(path, data):
 
 
 class Client:
-    def __init__(self, root):
+    def __init__(self, root, *, deadline=None):
+        self.deadline = deadline
         self.path = root / "tools/client.py"
         if not self.path.exists():
-            with urllib.request.urlopen(ORIGIN + "/client.py", timeout=15) as response:
+            with urllib.request.urlopen(
+                ORIGIN + "/client.py", timeout=bounded_timeout(15, deadline)
+            ) as response:
                 data = response.read(256_000)
             if hashlib.sha256(data).hexdigest() != CLIENT_SHA:
                 raise ValueError(
@@ -41,23 +46,30 @@ class Client:
 
     def __call__(self, *args):
         env = dict(os.environ, HACK_TOKEN=token(), HACK_SERVER=ORIGIN)
-        p = subprocess.run(
-            [sys.executable, "-I", str(self.path), *map(str, args)],
-            env=env,
-            check=False,
-            capture_output=True,
-            timeout=40,
-        )
+        cap = {"progress": 8, "status": 8, "submit": 20}.get(args[0], 40)
+        try:
+            p = subprocess.run(
+                [sys.executable, "-I", str(self.path), *map(str, args)],
+                env=env,
+                check=False,
+                capture_output=True,
+                timeout=bounded_timeout(cap, self.deadline),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"Contest client {args[0]} timed out") from exc
         try:
             reply = json.loads(p.stdout)
         except ValueError as exc:
             raise RuntimeError(
                 f"Contest client failed for {args[0]} (exit {p.returncode})"
             ) from exc
-        if p.returncode or isinstance(reply, dict) and reply.get("error"):
-            raise RuntimeError(
-                f"Contest client {args[0]}: {str(reply.get('error'))[:400]}"
-            )
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if p.returncode or error:
+            raise RuntimeError(f"Contest client {args[0]}: {str(error)[:400]}")
+        if not isinstance(reply, dict) and not (
+            args[0] == "problems" and isinstance(reply, list)
+        ):
+            raise RuntimeError(f"Unrecognized response from contest client {args[0]}")
         return reply
 
 
@@ -66,6 +78,22 @@ def numeric(value):
     if not re.fullmatch(r"[1-9][0-9]{0,8}", value):
         raise ValueError("Expected a positive numeric problem or solution id")
     return value
+
+
+def statement_time_limit(statement):
+    match = re.search(
+        r"(?im)^[ \t]*(?:лимиты соревнования|лимит времени|ограничение времени|"
+        r"time limit(?: per test)?)\s*:\s*(\d+(?:[.,]\d+)?)\s*"
+        r"(мс|ms|миллисекунд\w*|milliseconds?|секунд\w*|seconds?|sec|с|s)\b",
+        statement[:2048].replace("*", ""),
+    )
+    if not match:
+        return None
+    value, unit = match.groups()
+    seconds = float(value.replace(",", "."))
+    if unit.lower() in {"мс", "ms"} or unit.lower().startswith(("милли", "milli")):
+        seconds /= 1000
+    return seconds if math.isfinite(seconds) and 0 < seconds <= 60 else None
 
 
 def unwrap(obj, *keys):
@@ -106,16 +134,24 @@ def download(client, root, only=None):
     if not isinstance(items, list):
         raise TypeError("Unknown problem list shape; see raw/problems.json")
     ids = [numeric(unwrap(item, "number", "problem_id", "id")) for item in items]
-    if only and only not in ids:
-        raise ValueError(f"Unknown problem {only}")
+    selected = [only] if isinstance(only, str) else list(only or ids)
+    if unknown := set(selected) - set(ids):
+        raise ValueError(f"Unknown problems {', '.join(sorted(unknown))}")
     folders = []
     errors = {}
-    for pid in [only] if only else ids:
-        raw = client("problem", pid)
-        save(root / f"raw/{pid}.json", raw)
+    for pid in dict.fromkeys(selected):
         try:
+            raw = client("problem", pid)
+            save(root / f"raw/{pid}.json", raw)
             folders.append(normalize(root, pid, raw))
-        except (KeyError, ValueError, TypeError, SyntaxError) as exc:
+        except (
+            KeyError,
+            ValueError,
+            TypeError,
+            SyntaxError,
+            RuntimeError,
+            OSError,
+        ) as exc:
             errors[pid] = str(exc)
     save(root / "import-errors.json", errors)
     if errors:

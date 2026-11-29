@@ -5,6 +5,14 @@ import re
 NAME = re.compile(r"[a-z][a-z0-9_]{0,30}")
 
 
+def max_repeated_queries(row_bytes, byte_limit):
+    width = row_bytes + 1
+    count = max(0, (byte_limit - 2) // width)
+    while count and len(str(count)) + 1 + count * width > byte_limit:
+        count -= 1
+    return count
+
+
 def bound(value, names):
     if type(value) is int:
         return value

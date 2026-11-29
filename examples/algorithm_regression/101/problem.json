@@ -1,0 +1,71 @@
+{
+  "id": "101",
+  "statement": "# Directed shortest route\n\nCompute the number of edges on a shortest route from vertex `s` to vertex `t` in a directed unweighted graph.\n\n## Input\n\nThe first line contains `n m` with `1 <= n <= 100` and `0 <= m <= 300`. The next `m` lines contain directed edges `u v`. The last line contains `s t`. Every vertex label belongs to `1..n`. Parallel edges and self-loops are permitted.\n\n## Output\n\nPrint the minimum number of edges, or `-1` if `t` is unreachable. The distance from a vertex to itself is zero.\n",
+  "reference": "reference.py",
+  "solutions": {
+    "1": "variant-1.py",
+    "2": "variant-2.py",
+    "3": "variant-3.py",
+    "4": "variant-4.py",
+    "5": "variant-5.py"
+  },
+  "samples": [
+    {
+      "input": "4 3\n1 2\n2 3\n3 4\n1 4\n",
+      "output": "3\n"
+    }
+  ],
+  "grammar": {
+    "kind": "rows",
+    "sections": [
+      {
+        "fields": [
+          {
+            "name": "n",
+            "min": 1,
+            "max": 100
+          },
+          {
+            "name": "m",
+            "min": 0,
+            "max": 300
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "u",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "v",
+            "min": 1,
+            "max": "$n"
+          }
+        ],
+        "repeat": "$m"
+      },
+      {
+        "fields": [
+          {
+            "name": "start",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "target",
+            "min": 1,
+            "max": "$n"
+          }
+        ]
+      }
+    ]
+  },
+  "complete": true,
+  "compare": {
+    "kind": "tokens"
+  },
+  "seconds": 2
+}

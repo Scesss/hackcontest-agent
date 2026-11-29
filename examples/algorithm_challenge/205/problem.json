@@ -1,0 +1,67 @@
+{
+  "id": "205",
+  "statement": "# Exact item quota\n\nChoose exactly `p` distinct items with total weight at most `capacity`. Maximize their combined value. Values can be negative.\n\n## Input\nThe first line contains `n p capacity` with `1 <= p <= n <= 60` and `1 <= capacity <= 250`. The second line contains `n` weights in `1..100`. The third line contains `n` values in `-1000..1000`.\n\n## Output\nPrint the maximum possible combined value, or `IMPOSSIBLE` if no subset of exactly `p` items fits.\n",
+  "grammar": {
+    "kind": "rows",
+    "sections": [
+      {
+        "fields": [
+          {
+            "name": "n",
+            "min": 1,
+            "max": 60
+          },
+          {
+            "name": "picks",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "capacity",
+            "min": 1,
+            "max": 250
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "weight",
+            "min": 1,
+            "max": 100,
+            "count": "$n"
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "values",
+            "min": -1000,
+            "max": 1000,
+            "count": "$n"
+          }
+        ]
+      }
+    ]
+  },
+  "complete": true,
+  "compare": {
+    "kind": "tokens"
+  },
+  "reference": "reference.py",
+  "solutions": {
+    "1": "variant-1.py",
+    "2": "variant-2.py",
+    "3": "variant-3.py",
+    "4": "variant-4.py",
+    "5": "variant-5.py"
+  },
+  "samples": [
+    {
+      "input": "3 2 10\n6 3 3\n10 4 3\n",
+      "output": "14\n"
+    }
+  ],
+  "seconds": 2
+}

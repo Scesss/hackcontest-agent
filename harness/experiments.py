@@ -47,12 +47,13 @@ class ExperimentModel(Model):
 def history(folder):
     attempts = Counter()
     routes = defaultdict(dict)
+    stages = defaultdict(dict)
     repairs = {}
     for path in sorted(folder.glob("*/summary.json")):
         summary = json.loads(path.read_text())
         for key, count in summary["model_calls"].items():
             action, _, pair = key.partition(":")
-            if action in ("hypothesis", "blocks"):
+            if action in ("timing", "hypothesis", "blocks"):
                 attempts[pair] += count
         for line in (path.parent / "events.jsonl").read_text().splitlines():
             event = json.loads(line)
@@ -64,6 +65,21 @@ def history(folder):
                 routes[pair][route] = {"review_path": route, "verdict": verdict}
             if not pair:
                 continue
+            origin = event.get("origin")
+            if origin in {"timing", "modular"} and verdict:
+                stages[pair][origin] = {
+                    k: event[k]
+                    for k in (
+                        "origin",
+                        "verdict",
+                        "reason",
+                        "size_bytes",
+                        "reference_seconds",
+                        "seconds",
+                        "python_digit_limit",
+                    )
+                    if k in event
+                }
             reason = event.get("model_reason")
             if reason in {"truncated_response_json", "malformed_response_json"}:
                 repairs[pair] = {"verdict": reason}
@@ -76,7 +92,10 @@ def history(folder):
                 repairs[pair] = {"verdict": verdict}
             elif event.get("event") in {"hypothesis", "review_without_input"}:
                 repairs.pop(pair, None)
-    observations = {pair: list(notes.values())[-6:] for pair, notes in routes.items()}
+    observations = {
+        pair: [*stages[pair].values(), *list(routes[pair].values())[-6:]]
+        for pair in stages.keys() | routes.keys()
+    }
     for pair, repair in repairs.items():
         observations.setdefault(pair, []).append(repair)
     return attempts, observations

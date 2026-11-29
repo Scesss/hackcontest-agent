@@ -1,0 +1,68 @@
+{
+  "id": "105",
+  "statement": "# Common supervisor\n\nFind the lowest common ancestor of each pair of vertices in a rooted tree.\n\n## Input\n\nThe first line contains `n q` with `1 <= n,q <= 200`. The second line contains exactly `n` numbers, the parents of vertices `1..n`. Vertex 1 is the root and its parent is encoded as 0. For each vertex `i >= 2`, the parent is in `1..i-1`. Each of the next `q` lines contains two labels in `1..n`, which may be equal.\n\n## Output\n\nFor each pair, print the label of its deepest common ancestor. A vertex is its own ancestor.\n",
+  "reference": "reference.py",
+  "solutions": {
+    "1": "variant-1.py",
+    "2": "variant-2.py",
+    "3": "variant-3.py",
+    "4": "variant-4.py",
+    "5": "variant-5.py"
+  },
+  "samples": [
+    {
+      "input": "5 1\n0 1 2 2 1\n3 4\n",
+      "output": "2\n"
+    }
+  ],
+  "grammar": {
+    "kind": "rows",
+    "sections": [
+      {
+        "fields": [
+          {
+            "name": "n",
+            "min": 1,
+            "max": 200
+          },
+          {
+            "name": "q",
+            "min": 1,
+            "max": 200
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "parent",
+            "min": 0,
+            "max": "$n",
+            "count": "$n"
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "a",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "b",
+            "min": 1,
+            "max": "$n"
+          }
+        ],
+        "repeat": "$q"
+      }
+    ]
+  },
+  "complete": false,
+  "compare": {
+    "kind": "tokens"
+  },
+  "seconds": 2,
+  "validator": "validate.py"
+}

@@ -8,6 +8,55 @@ from harness.review_tree import decision_routes, visible_routes
 from harness.source import read_model_source
 
 
+def test_functional_routes_cover_merge_certificates_trees_sweeps_and_intervals():
+    cases = [
+        (
+            "def merge_sort(a):\n    mid = len(a) // 2",
+            {"recursive merge / split-and-buffer-invariants"},
+        ),
+        (
+            (
+                "double rb = 100;\ndouble mb = (lb + rb) / 2;\ncolor[v] = c;\n"
+                "cout << setprecision(8) << result;"
+            ),
+            {
+                "search / search-ceiling",
+                "search / value-and-certificate",
+                "floating predicates / printed-precision",
+            },
+        ),
+        (
+            (
+                "bool visit(TreeNode* node) {\n  auto l = node->left;\n"
+                "  return l->key < node->key && node->color == black;\n}"
+            ),
+            {
+                "binary-tree validation / ancestor-bounds",
+                "binary-tree validation / empty-children-and-path-state",
+            },
+        ),
+        (
+            "events.append((start, value))\nevents.sort()",
+            {"event sweep / objective-and-reconstruction"},
+        ),
+        (
+            (
+                "for j in range(i, min(n, i + 20)):\n"
+                "    score ^= values[j]\n    maximum = max(maximum, values[j])"
+            ),
+            {
+                "bitwise interval score / independent-interval-oracle",
+                "bitwise interval score / fixed-window-length",
+            },
+        ),
+    ]
+    for source, expected in cases:
+        routes = {route["path"]: route for route in decision_routes(source)}
+        assert expected <= routes.keys()
+        assert all(routes[path]["mode"] == "functional" for path in expected)
+        assert all(routes[path]["lines"] for path in expected)
+
+
 def test_tree_requires_parent_signal_and_tries_unused_functional_routes_first():
     source = "def orient(a, b): return cross(a, b)\nvertices.sort()\nif orient(a, b) == 0: pass\n"
     routes = decision_routes(source)
@@ -160,7 +209,7 @@ def test_prefix_hash_route_keeps_update_and_predicate_in_focus():
     first = routes[0]
     assert first["path"] == "prefix comparisons / exact-equality"
     assert first["lines"] == [3, 4]
-    assert "exact prefix oracle" in first["check"]
+    assert "first length queried by binary search" in first["check"]
     assert not any(
         route["path"].endswith("exact-equality")
         for route in decision_routes(source, suffix=".cpp")

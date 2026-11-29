@@ -70,7 +70,6 @@ class Grammar:
                 raise ValueError("word requires an explicit alphanumeric alphabet")
 
     def valid(self, data, *, expanded=False):
-        expanded = expanded and self.spec["kind"] in ("integer", "array", "rows")
         max_bytes = EXPANDED_INPUT_BYTES if expanded else INPUT_BYTES
         if not data or len(data) > max_bytes:
             return False
@@ -91,6 +90,14 @@ class Grammar:
                 raise ValueError
             return value
 
+        def root(parent, vertex):
+            while vertex in parent:
+                ancestor = parent[vertex]
+                if ancestor in parent:
+                    parent[vertex] = parent[ancestor]
+                vertex = ancestor
+            return vertex
+
         try:
             count = integer(spec["cases"]) if "cases" in spec else 1
             if count > max_items:
@@ -110,7 +117,7 @@ class Grammar:
                         return False
                 else:
                     size = integer(spec["size"])
-                    if size > max_items:
+                    if size > max_items and (kind == "array" or not expanded):
                         return False
                     if kind == "array":
                         values = [integer(spec["value"]) for _ in range(size)]
@@ -122,19 +129,24 @@ class Grammar:
                         edge_count = integer(spec["edges"])
                         if edge_count > size * (size - 1) // 2:
                             return False
-                        groups = [{i} for i in range(1, size + 1)]
+                        connected = spec.get("connected", False)
+                        if connected and edge_count < size - 1:
+                            return False
+                        parent = {}
+                        components = size
                         seen = set()
+
                         for _ in range(edge_count):
                             u, v = sorted((integer((1, size)), integer((1, size))))
                             if u == v or (u, v) in seen:
                                 return False
                             seen.add((u, v))
-                            left = next(g for g in groups if u in g)
-                            right = next(g for g in groups if v in g)
-                            if left != right:
-                                left.update(right)
-                                groups.remove(right)
-                        if spec.get("connected") and len(groups) != 1:
+                            if connected:
+                                left, right = root(parent, u), root(parent, v)
+                                if left != right:
+                                    parent[max(left, right)] = min(left, right)
+                                    components -= 1
+                        if connected and components != 1:
                             return False
                 total += size
             return total <= spec.get("total_size", total) and next(tokens, None) is None

@@ -25,6 +25,7 @@ class Branch:
     context: str = ""
     priority: int = 0
     suffixes: tuple[str, ...] = ()
+    timing: bool = False
 
 
 TOURNAMENT_CONTEXT = r"\b(?:tournament|round[ -]robin|турнир\w*)\b"
@@ -92,6 +93,14 @@ TREE = (
                 "For a stated tolerance compare using that exact absolute or relative threshold. Trace the predicate through to stdout.",
                 priority=2,
             ),
+            Branch(
+                "printed-precision",
+                (r"\bsetprecision\s*\(|%\.\d+[fg]|:\.\d+[fg]",),
+                "Compare the value parsed from stdout with an exact or higher-precision oracle under the stated tolerance. "
+                "Without fixed formatting, setprecision counts significant digits. With fixed formatting it counts decimal places. "
+                "Trace a legal finite value away from zero where the printed rounding step can exceed the absolute tolerance.",
+                priority=6,
+            ),
         ),
     ),
     Branch(
@@ -117,7 +126,115 @@ TREE = (
     Branch(
         "search",
         (BINARY_SIGNAL,),
-        children=(Branch("monotone-interval", (), BINARY_REVIEW),),
+        children=(
+            Branch("monotone-interval", (), BINARY_REVIEW),
+            Branch(
+                "search-ceiling",
+                (r"\b(?:hi|high|right|upper\w*|r|rb)\s*=\s*\d",),
+                "Derive a search ceiling from the full legal domain and the actual units of the predicate. "
+                "If the ceiling is a constant, check whether a small number of legal wide-spaced records has an optimum above it. "
+                "Compare the optimum using exact arithmetic when possible. For a two-color threshold graph, "
+                "sort the exact pair thresholds and track when the first odd cycle makes the graph infeasible.",
+                priority=5,
+            ),
+            Branch(
+                "value-and-certificate",
+                (r"\b(?:\w*color\w*|witness\w*|assignment\w*|chosen|selected)\b",),
+                "Trace both the accepted value and its certificate across the last feasible and infeasible iterations. "
+                "Check whether a rejected iteration writes partial choices into the buffer the program prints. "
+                "Validate the printed certificate at the printed value even if the scalar optimum agrees. "
+                "Accept different choices that satisfy the same constraints. "
+                "For two-way assignments, enumerate all assignments on a tiny instance and check every required pair.",
+                priority=6,
+            ),
+        ),
+    ),
+    Branch(
+        "recursive merge",
+        (r"\b(?:\w*merge\w*|sort_)\s*\(", r"\b(?:len|mid\w*)\b|//\s*2|/\s*2\b"),
+        context=r"\bmerge sort\b|сортировк\w*\s+слиянием",
+        children=(
+            Branch(
+                "split-and-buffer-invariants",
+                (),
+                "Record each child range with its own bounds and check that the next two ranges partition it exactly. "
+                "Inspect an empty input, a pair in reverse order, and unequal child sizes inside recursion. "
+                "If a split uses the other child's length, choose lengths whose split indices actually differ and verify the base case does not bypass the split. "
+                "When arrays alternate roles, trace where each child writes and where the parent reads. For a stale read, ensure sorting changes an element that the parent then consumes. "
+                "Verify length, multiset and order separately against a direct sort.",
+                priority=6,
+            ),
+        ),
+    ),
+    Branch(
+        "binary-tree validation",
+        (
+            r"\b(?:tree\w*|\w*node\w*|inorder)\b",
+            r"\b(?:key|value)\b",
+            r"\b(?:left|right)\b",
+        ),
+        context=r"red.black|красно.черн\w*|binary.search.tree|дерево поиска",
+        children=(
+            Branch(
+                "ancestor-bounds",
+                (),
+                "Local inequalities on every parent-child edge do not establish the search-tree invariant. "
+                "Check strict inherited lower and upper bounds, or the entire in-order sequence. "
+                "Start with a small tree with valid shape and path summaries. Change only a deeper key so that it crosses an ancestor bound while adjacent comparisons remain true. "
+                "If subtree extrema are used, check maximum on the left and minimum on the right.",
+                priority=6,
+            ),
+            Branch(
+                "empty-children-and-path-state",
+                (r"\b(?:color|colour|black|nil|nullptr|black_?height)\b",),
+                "Distinguish a real node with no children from its two implicit leaf children. "
+                "Apply the same path-score base case to either absent child and count each real node exactly once. "
+                "For colored trees check the empty tree, a real red leaf with a black parent, and mirror shapes with exactly one absent child. "
+                "Keep the search-tree ordering correct to isolate color and path-score errors.",
+                priority=6,
+            ),
+        ),
+    ),
+    Branch(
+        "event sweep",
+        (r"\b(?:\w*event\w*|z1|z2|\w*endpoint\w*)\b", r"\b(?:sort|sorted|sweep)\b"),
+        children=(
+            Branch(
+                "objective-and-reconstruction",
+                (),
+                "A feasible state can have a worse objective than a later feasible state. Compare small states with different objective values. "
+                "For early exit on feasibility, place the worse feasible state first in the order the program actually visits. "
+                "For endpoint sweeps apply all events at one coordinate before inspecting the next interval of positive width. "
+                "Make sure reconstruction covers the same expanded event list as value computation. Each interval can contribute two events. "
+                "Validate the output set independently. Where disjoint footprints are guaranteed, an exact cell-coverage oracle can check tiny instances.",
+                priority=6,
+            ),
+        ),
+    ),
+    Branch(
+        "bitwise interval score",
+        (r"\^|\bxor\w*\b", r"\b(?:max|maximum|max_element)\s*\(", r"\b(?:for|while)\b"),
+        children=(
+            Branch(
+                "independent-interval-oracle",
+                (),
+                "If all terms are masked by the same interval maximum, bitwise AND distributes over their XOR. "
+                "Enumerate legal intervals on a small array with a direct running XOR and running maximum. "
+                "Check inclusive endpoints and minimum length. If candidate pruning keeps a few endpoints per class, "
+                "derive which pairs it can represent and show a missing necessary pair before reporting an error.",
+                priority=5,
+            ),
+            Branch(
+                "fixed-window-length",
+                (
+                    r"\b(?:min|range)\s*\([^\n]*\+\s*\d{2,}|\b\w+\s*<=?\s*\w+\s*\+\s*\d{2,}",
+                ),
+                "Calculate the last interval length visited by the bounded loop, including its endpoint convention. "
+                "If longer intervals are legal, use the first omitted length when both implementations can finish cheaply. "
+                "Use neutral filler and draw the exact score with and without the far endpoint. Confirm that every shorter legal interval has a lower score.",
+                priority=6,
+            ),
+        ),
     ),
     Branch(
         "greatest common divisor",
@@ -230,8 +347,9 @@ TREE = (
             Branch(
                 "exact-equality",
                 (r"\b\w*hash\w*\b[^;\n]*(?:==|!=|%)|(?:==|!=)[^;\n]*\b\w*hash\w*\b",),
-                "Check whether matching fingerprints are followed by exact comparison. Compare the binary-search predicate with an exact prefix oracle on ordinary short strings. "
-                "Report a fingerprint-only representation as a source limitation if there is no ordinary functional mismatch.",
+                "Check whether matching hashes are followed by exact comparison. For a rolling hash with a small modulus, enumerate short legal strings of the same length using the source recurrence. "
+                "Find equal hashes for two strings whose first characters differ. Appending the same suffix preserves the collision and can place it at the first length queried by binary search. "
+                "Trace every midpoint against direct string comparison and make the wrong prefix change the cheapest legal action or the final answer.",
                 priority=6,
             ),
             Branch(
@@ -435,6 +553,7 @@ TREE = (
                 "Separate one-time preprocessing from per-query work. If the digit loop computes base**i afresh, account for each power and addition on growing integers. A rolling value x=base*x+digit gives a direct exact parse. "
                 "For x in a list of L terms, a miss can take L comparisons. Derive the combined query count times per-query work, even when the arithmetic is exact.",
                 static=True,
+                timing=True,
             ),
             Branch(
                 "divisor-scan",
@@ -444,6 +563,7 @@ TREE = (
                 "Check for an early break or an actual shrinking bound before claiming the full count. "
                 "Compare it with remainder reduction. The scan can still return the correct largest divisor.",
                 static=True,
+                timing=True,
             ),
         ),
     ),
@@ -452,20 +572,53 @@ TREE = (
         (r"\b(?:for|while)\b",),
         children=(
             Branch(
+                "input-output-volume",
+                (r"\bfor\b[^\n]*\brange\s*\(", r"\binput\s*\(", r"\bprint\s*\("),
+                "If the candidate reads a separate record and prints a separate answer "
+                "on every iteration, fill the byte budget with the shortest legal repeated "
+                "row as the first test. Trace which row gives the longest answer and can "
+                "satisfy all queries at the earliest step of the reference. Among equally "
+                "good numeric rows choose the smallest. Include the count header and newlines "
+                "in the byte budget.",
+                static=True,
+                priority=8,
+                timing=True,
+                suffixes=(".py",),
+            ),
+            Branch(
                 "overlapping-scans",
                 (
                     r"\b(?:\w*(?:slice|range)\w*(?:min|max)\w*|\w*(?:min|max)\w*(?:slice|range)\w*)\s*\(",
                 ),
                 "If every pair scans the interval between its endpoints and the complementary cyclic interval, the total scanned length per pair is the full collection. For one interval, sum the lengths across pairs. "
-                "Account separately for exact prefix comparisons. "
+                "Account separately for exact prefix comparisons. Distinct maximum-length names can share a long prefix while differing only in a short fixed-width suffix. "
                 "Check whether a running aggregate or precomputed range query gives the same value. Report this as cost when the direct range result is correct.",
                 static=True,
+                timing=True,
             ),
             Branch(
                 "membership",
                 (r"\bif\b[^\n]*\bin\s+\w+|\bfind\s*\(",),
                 "Determine whether membership checks the original key and derive the lookup cost for the actual collection. Separate generated data size from the number of queries.",
                 static=True,
+                timing=True,
+            ),
+            Branch(
+                "residue-bucket-scan",
+                (
+                    r"\[[^\]\n]*%[^\]\n]*\]\.append\(",
+                    r"\b(?:if|elif)\b[^\n]*\bin\s+\w+\[[^\]\n]*%[^\]\n]*\]",
+                ),
+                "Reproduce the append order and find the longest residue bucket. Repeating "
+                "its last legal key forces a full scan on every query. Also try the smallest "
+                "nonmember with that residue. Count the query header and newlines in the byte "
+                "budget, and rank by the number of queries times the bucket size. Separate "
+                "this lookup cost from preprocessing and I/O. If bucket construction is fixed, "
+                "its maximum size is independent of the query count.",
+                static=True,
+                priority=6,
+                timing=True,
+                suffixes=(".py",),
             ),
         ),
     ),
@@ -518,6 +671,7 @@ def decision_routes(source, observations=(), *, statement="", suffix=""):
                         "lines": anchors,
                         "check": branch.question,
                         "mode": "static" if branch.static else "functional",
+                        **({"timing": True} if branch.timing else {}),
                     },
                 )
             )

@@ -4,9 +4,11 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +16,31 @@ from pathlib import Path
 from .inputs import EXPANDED_INPUT_BYTES
 
 IMAGE = "hackcontest-runner:local"
+WORKER_RUN_ID_ENV = "HACK_WORKER_RUN_ID"
+WORKER_RUN_LABEL = "org.hackcontest.worker-run"
+PYTHON = "/usr/bin/python3"
+PYTHON_SOURCE = "solution.py"
+CPP_COMPILE = (
+    "g++",
+    "-std=c++17",
+    "-O2",
+    "-pipe",
+    "-fmax-errors=3",
+    "solution.cpp",
+    "-o",
+    "program",
+)
+COMPILE_WORKER = """
+ulimit -f 32768
+cp /program solution.cpp || exit 126
+timeout 40 "$@" 2>/tmp/errors
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    head -c 1600 /tmp/errors >&2
+    exit "$rc"
+fi
+cat program
+"""
 # Leave room for escaped newlines and the two outputs in a checker request.
 MAX_PROGRAM_INPUT_BYTES = 3 * EXPANDED_INPUT_BYTES
 DEFAULT_OUTPUT_LIMIT = 65536
@@ -60,26 +87,77 @@ class Result:
     code: int | None = None
 
 
-def container(source, argv, data, timeout, *, compile_mode=False, stdout=None):
+def cleanup_worker_containers(run_id: str, deadline: float) -> int:
+    """Remove containers labeled for this worker run within a monotonic deadline."""
+    remaining = deadline - time.monotonic()
+    if not run_id or remaining <= 0:
+        return 0
+    try:
+        listed = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "--all",
+                "--quiet",
+                "--no-trunc",
+                "--filter",
+                f"label={WORKER_RUN_LABEL}={run_id}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=remaining,
+        )
+        ids = {
+            value
+            for value in listed.stdout.splitlines()
+            if re.fullmatch(r"[a-f0-9]{64}", value)
+        }
+        remaining = deadline - time.monotonic()
+        if listed.returncode or not ids or remaining <= 0:
+            return 0
+        removed = subprocess.run(
+            ["docker", "rm", "--force", "--", *sorted(ids)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=remaining,
+        )
+        return len(ids.intersection(removed.stdout.splitlines()))
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+
+
+def container(
+    source, argv, data, timeout, *, compile_mode=False, stdout=None, mount="/program"
+):
     # Imported submissions may be mode 0600; keep originals private and expose one file.
     with tempfile.TemporaryDirectory(prefix="hc-source-") as directory:
         staged = Path(directory) / "program"
         shutil.copyfile(source, staged)
         staged.chmod(0o555)
-        return _run_container(staged, argv, data, timeout, compile_mode, stdout)
+        return _run_container(staged, argv, data, timeout, compile_mode, stdout, mount)
 
 
-def _run_container(source, argv, data, timeout, compile_mode, stdout):
+def _run_container(source, argv, data, timeout, compile_mode, stdout, mount):
     name = "hc-" + uuid.uuid4().hex
+    flags = ["--init"]
+    if run_id := os.environ.get(WORKER_RUN_ID_ENV):
+        flags.extend(("--label", f"{WORKER_RUN_LABEL}={run_id}"))
     command = [
         "docker",
         "run",
         "--rm",
+        *flags,
         "--name",
         name,
         "-i",
         "--network",
         "none",
+        "--env",
+        "LANG=C.UTF-8",
+        "--env",
+        "PYTHONINTMAXSTRDIGITS=0",
         "--read-only",
         "--cap-drop",
         "ALL",
@@ -100,7 +178,7 @@ def _run_container(source, argv, data, timeout, compile_mode, stdout):
         "--log-driver",
         "none",
         "--mount",
-        f"type=bind,src={source.resolve()},dst=/program,readonly",
+        f"type=bind,src={source.resolve()},dst={mount},readonly",
         IMAGE,
         *argv,
     ]
@@ -121,33 +199,29 @@ def _run_container(source, argv, data, timeout, compile_mode, stdout):
 
 
 class Program:
-    def __init__(self, path: Path, cache: Path):
+    def __init__(self, path: Path, cache: Path, *, unlimited_python=True):
         self.path = path.resolve(strict=True)
         self.error = None
-        if path.suffix == ".py":
-            self.argv = ["python", "-I", "-B", "/program"]
+        self.is_python = path.suffix == ".py"
+        if self.is_python:
+            self.argv = [PYTHON, "-B"]
+            if not unlimited_python:
+                self.argv.extend(("-X", "int_max_str_digits=4300"))
+            self.argv.append(PYTHON_SOURCE)
             return
         if path.suffix not in {".cpp", ".cc", ".cxx"}:
             raise ValueError(f"Unsupported language: {path.suffix}")
         image_id = subprocess.check_output(
             ["docker", "image", "inspect", IMAGE, "--format", "{{.Id}}"], text=True
         ).strip()
-        key = hashlib.sha256(
-            image_id.encode() + b":gnu++20:-O2:" + self.path.read_bytes()
-        ).hexdigest()
+        toolchain = "\0".join((image_id, *CPP_COMPILE)).encode()
+        key = hashlib.sha256(toolchain + b"\0" + self.path.read_bytes()).hexdigest()
         cache.mkdir(parents=True, exist_ok=True)
         target = cache / key
         if not target.is_file():
             build = container(
                 self.path,
-                [
-                    "sh",
-                    "-c",
-                    (
-                        "ulimit -f 32768; timeout 40 g++ -x c++ -std=gnu++20 -O2 /program -o /tmp/bin 2>/tmp/errors; "
-                        'rc=$?; if [ "$rc" -ne 0 ]; then head -c 1600 /tmp/errors >&2; exit "$rc"; fi; cat /tmp/bin'
-                    ),
-                ],
+                ["sh", "-c", COMPILE_WORKER, "compile", *CPP_COMPILE],
                 b"",
                 60,
                 compile_mode=True,
@@ -185,18 +259,19 @@ class Program:
             raise ValueError("Invalid sandbox output limit")
         argv = self.argv
         if python_digit_limit is not None:
-            if self.path.suffix != ".py" or not 640 <= python_digit_limit <= 10000:
+            if not self.is_python or not 640 <= python_digit_limit <= 10000:
                 raise ValueError("Invalid Python decimal conversion limit")
             argv = [
-                *argv[:-1],
+                PYTHON,
+                "-B",
                 "-X",
                 f"int_max_str_digits={python_digit_limit}",
-                argv[-1],
+                PYTHON_SOURCE,
             ]
         process = container(
             self.path,
             [
-                "python",
+                PYTHON,
                 "-I",
                 "-c",
                 WORKER,
@@ -207,6 +282,7 @@ class Program:
             ],
             data,
             seconds + 20,
+            mount=f"/tmp/{PYTHON_SOURCE}" if self.is_python else "/program",
         )
         if process.returncode:
             raise RuntimeError(

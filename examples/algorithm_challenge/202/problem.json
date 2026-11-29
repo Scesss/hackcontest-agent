@@ -1,0 +1,62 @@
+{
+  "id": "202",
+  "statement": "# Undoable network\n\nMaintain a partition of vertices under joining and undo operations, together with component size and connectivity queries.\n\n## Input\nThe first line contains `n q` with `1 <= n <= 200` and `1 <= q <= 400`. Each of the next `q` lines contains `kind u v`, with `1 <= kind <= 4` and `1 <= u,v <= n`.\n\n* Type 1 joins the components of `u` and `v`. Joining two already connected vertices has no effect and does not count as a change.\n* Type 2 undoes the latest type 1 change that has not already been undone. If there is none, do nothing. Ignore `u` and `v`.\n* Type 3 asks for the current size of the component containing `u`. Ignore `v`.\n* Type 4 asks whether `u` and `v` belong to the same component.\n\n## Output\nPrint one answer per query. For type 3 print a number; for type 4 print `YES` or `NO`.\n",
+  "grammar": {
+    "kind": "rows",
+    "sections": [
+      {
+        "fields": [
+          {
+            "name": "n",
+            "min": 1,
+            "max": 200
+          },
+          {
+            "name": "q",
+            "min": 1,
+            "max": 400
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "name": "kind",
+            "min": 1,
+            "max": 4
+          },
+          {
+            "name": "u",
+            "min": 1,
+            "max": "$n"
+          },
+          {
+            "name": "v",
+            "min": 1,
+            "max": "$n"
+          }
+        ],
+        "repeat": "$q"
+      }
+    ]
+  },
+  "complete": true,
+  "compare": {
+    "kind": "tokens"
+  },
+  "reference": "reference.py",
+  "solutions": {
+    "1": "variant-1.py",
+    "2": "variant-2.py",
+    "3": "variant-3.py",
+    "4": "variant-4.py",
+    "5": "variant-5.py"
+  },
+  "samples": [
+    {
+      "input": "4 3\n1 1 2\n3 2 1\n4 3 4\n",
+      "output": "2\nNO\n"
+    }
+  ],
+  "seconds": 2
+}
